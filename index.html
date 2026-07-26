@@ -112,7 +112,7 @@ function App() {
             <p className="text-xs text-slate-500">Water Quality Testing — Sample, Batch &amp; Test Type Core (Phase 1-2)</p>
           </div>
           <nav className="flex gap-1 bg-slate-100 rounded-lg p-1">
-            {["samples", "batches", "parameters", "inventory", "instruments"].map(t => (
+            {["samples", "batches", "parameters", "inventory", "instruments", "audit trail"].map(t => (
               <button
                 key={t}
                 onClick={() => setTab(t)}
@@ -133,6 +133,7 @@ function App() {
         {tab === "parameters" && <ParametersTab notify={notify} />}
         {tab === "inventory" && <InventoryTab notify={notify} />}
         {tab === "instruments" && <InstrumentsTab notify={notify} />}
+        {tab === "audit trail" && <AuditTrailTab notify={notify} />}
       </main>
 
       {toast && (
@@ -1570,6 +1571,102 @@ function InstrumentDetailModal({ instrumentId, onClose, notify }) {
             {usageLog.length === 0 && <div className="text-slate-400">No usage recorded yet.</div>}
           </div>
         </div>
+      </div>
+    </div>
+  );
+}
+
+// ====== AUDIT TRAIL TAB (Ch 12 — read-only, immutable log viewer) ======
+function AuditTrailTab({ notify }) {
+  const [entries, setEntries] = useState([]);
+  const [modules, setModules] = useState([]);
+  const [actions, setActions] = useState([]);
+  const [total, setTotal] = useState(0);
+  const [loading, setLoading] = useState(true);
+  const [filters, setFilters] = useState({ tableName: "", recordId: "", user: "", action: "", dateFrom: "", dateTo: "" });
+
+  const load = useCallback(async () => {
+    setLoading(true);
+    try {
+      const data = await callApi("listAuditLog", filters);
+      setEntries(data.entries);
+      setModules(data.modules);
+      setActions(data.actions);
+      setTotal(data.total);
+    } catch (e) { notify(e.message, true); }
+    setLoading(false);
+  }, [filters, notify]);
+
+  useEffect(() => { load(); }, [load]);
+
+  return (
+    <div>
+      <div className="flex items-center justify-between mb-4">
+        <h2 className="text-lg font-semibold text-slate-900">Audit Trail</h2>
+        <span className="text-xs text-slate-500">Every field change, everywhere in the system — nothing here can be edited or deleted.</span>
+      </div>
+
+      <div className="bg-white border border-slate-200 rounded-xl p-4 mb-4 flex flex-wrap gap-2">
+        <select value={filters.tableName} onChange={e => setFilters({ ...filters, tableName: e.target.value })} className="input w-auto">
+          <option value="">All modules</option>
+          {modules.map(m => <option key={m} value={m}>{m}</option>)}
+        </select>
+        <select value={filters.action} onChange={e => setFilters({ ...filters, action: e.target.value })} className="input w-auto">
+          <option value="">All actions</option>
+          {actions.map(a => <option key={a} value={a}>{a}</option>)}
+        </select>
+        <input placeholder="Record ID contains…" value={filters.recordId} onChange={e => setFilters({ ...filters, recordId: e.target.value })} className="input w-auto" />
+        <input placeholder="User contains…" value={filters.user} onChange={e => setFilters({ ...filters, user: e.target.value })} className="input w-auto" />
+        <input type="date" value={filters.dateFrom} onChange={e => setFilters({ ...filters, dateFrom: e.target.value })} className="input w-auto" title="From date" />
+        <input type="date" value={filters.dateTo} onChange={e => setFilters({ ...filters, dateTo: e.target.value })} className="input w-auto" title="To date" />
+        {Object.values(filters).some(Boolean) && (
+          <button onClick={() => setFilters({ tableName: "", recordId: "", user: "", action: "", dateFrom: "", dateTo: "" })}
+            className="text-xs text-teal-700 font-medium hover:underline px-2">Clear filters</button>
+        )}
+      </div>
+
+      <p className="text-xs text-slate-500 mb-2">
+        Showing {entries.length} of {total} matching entr{total === 1 ? "y" : "ies"}
+        {total > entries.length ? " (narrow the filters above to see more specific results)" : ""}.
+      </p>
+
+      <div className="bg-white border border-slate-200 rounded-xl overflow-x-auto">
+        <table className="w-full text-sm">
+          <thead className="bg-slate-50 text-slate-500 text-xs uppercase">
+            <tr>
+              <th className="text-left px-3 py-2">Timestamp</th>
+              <th className="text-left px-3 py-2">User</th>
+              <th className="text-left px-3 py-2">Module</th>
+              <th className="text-left px-3 py-2">Record</th>
+              <th className="text-left px-3 py-2">Field</th>
+              <th className="text-left px-3 py-2">Change</th>
+              <th className="text-left px-3 py-2">Action</th>
+              <th className="text-left px-3 py-2">Reason</th>
+            </tr>
+          </thead>
+          <tbody className="divide-y divide-slate-100 text-xs">
+            {loading && <tr><td className="px-3 py-6 text-slate-400" colSpan="8">Loading…</td></tr>}
+            {!loading && entries.length === 0 && <tr><td className="px-3 py-6 text-slate-400" colSpan="8">No matching audit entries.</td></tr>}
+            {entries.map(e => (
+              <tr key={e.LogID}>
+                <td className="px-3 py-2 text-slate-500 whitespace-nowrap">{String(e.Timestamp).slice(0, 19).replace("T", " ")}</td>
+                <td className="px-3 py-2">{e.User}</td>
+                <td className="px-3 py-2 text-slate-500">{e.TableName}</td>
+                <td className="px-3 py-2 mono">{e.RecordID}</td>
+                <td className="px-3 py-2 text-slate-500">{e.Field || "—"}</td>
+                <td className="px-3 py-2">
+                  {e.Field ? (
+                    <span><span className="text-slate-400 line-through">{String(e.OldValue) || "∅"}</span> → <span className="text-slate-700">{String(e.NewValue)}</span></span>
+                  ) : "—"}
+                </td>
+                <td className="px-3 py-2">
+                  <span className="px-1.5 py-0.5 rounded bg-slate-100 text-slate-600 text-[10px] font-medium">{e.Action}</span>
+                </td>
+                <td className="px-3 py-2 text-slate-500">{e.Reason || "—"}</td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
       </div>
     </div>
   );
