@@ -57,6 +57,13 @@ const STATUS_COLORS = {
   "Lost":             "bg-rose-100 text-rose-800",
   "Expired":          "bg-rose-100 text-rose-800",
   "Consumed":         "bg-gray-200 text-gray-600",
+  "Breakdown":        "bg-rose-100 text-rose-800",
+  "Calibration Failed": "bg-rose-100 text-rose-800",
+  "Calibration Overdue": "bg-rose-100 text-rose-800",
+  "Maintenance Overdue": "bg-rose-100 text-rose-800",
+  "Calibration Due Soon": "bg-amber-100 text-amber-800",
+  "Out of Service":   "bg-gray-300 text-gray-700",
+  "Retired":          "bg-gray-300 text-gray-700",
 };
 
 function StatusBadge({ status }) {
@@ -105,7 +112,7 @@ function App() {
             <p className="text-xs text-slate-500">Water Quality Testing — Sample, Batch &amp; Test Type Core (Phase 1-2)</p>
           </div>
           <nav className="flex gap-1 bg-slate-100 rounded-lg p-1">
-            {["samples", "batches", "parameters", "inventory"].map(t => (
+            {["samples", "batches", "parameters", "inventory", "instruments"].map(t => (
               <button
                 key={t}
                 onClick={() => setTab(t)}
@@ -125,6 +132,7 @@ function App() {
         {tab === "batches" && <BatchesTab notify={notify} />}
         {tab === "parameters" && <ParametersTab notify={notify} />}
         {tab === "inventory" && <InventoryTab notify={notify} />}
+        {tab === "instruments" && <InstrumentsTab notify={notify} />}
       </main>
 
       {toast && (
@@ -627,7 +635,7 @@ function SamplePicker({ samples, selectedIds, onToggle, onSelectAll, onClearAll 
 // ====== PARAMETERS TAB (Test Type & Parameter Management — Ch 05) ======
 const EMPTY_PARAM_FORM = {
   parameterId: "", name: "", shortName: "", unit: "", methodRef: "", category: "", testGroup: "",
-  instrument: "", formula: "", rawInputFields: "", lod: "", loq: "",
+  instrument: "", instrumentId: "", formula: "", rawInputFields: "", lod: "", loq: "",
   minDetection: "", maxDetection: "", decimalPlaces: "2",
   referenceLimitMin: "", referenceLimitMax: "", referenceStandard: "", tatHours: "", mandatory: true,
   linkedUsage: [] // [{inventoryId, qtyPerTest}] — chemicals/reagents auto-deducted per test
@@ -649,7 +657,7 @@ function paramRowToForm(p) {
   return {
     parameterId: p.ParameterID, name: p.Name || "", shortName: p.ShortName || "", unit: p.Unit || "",
     methodRef: p.MethodRef || "", category: p.Category || "", testGroup: p.TestGroup || "",
-    instrument: p.Instrument || "", formula: p.Formula || "", rawInputFields: p.RawInputFields || "",
+    instrument: p.Instrument || "", instrumentId: p.InstrumentID || "", formula: p.Formula || "", rawInputFields: p.RawInputFields || "",
     lod: p.LOD || "", loq: p.LOQ || "", minDetection: p.MinDetection ?? "", maxDetection: p.MaxDetection ?? "",
     decimalPlaces: String(p.DecimalPlaces ?? "2"), referenceLimitMin: p.ReferenceLimitMin ?? "",
     referenceLimitMax: p.ReferenceLimitMax ?? "", referenceStandard: p.ReferenceStandard || "",
@@ -662,6 +670,7 @@ function ParametersTab({ notify }) {
   const [params, setParams] = useState([]);
   const [panels, setPanels] = useState([]);
   const [inventoryItems, setInventoryItems] = useState([]);
+  const [instruments, setInstruments] = useState([]);
   const [loading, setLoading] = useState(true);
   const [showParamForm, setShowParamForm] = useState(false);
   const [showPanelForm, setShowPanelForm] = useState(false);
@@ -672,10 +681,13 @@ function ParametersTab({ notify }) {
   const load = useCallback(async () => {
     setLoading(true);
     try {
-      const [p, pn, inv] = await Promise.all([callApi("listParameterMaster"), callApi("listPanelMaster"), callApi("listInventoryMaster")]);
+      const [p, pn, inv, instr] = await Promise.all([
+        callApi("listParameterMaster"), callApi("listPanelMaster"), callApi("listInventoryMaster"), callApi("listInstruments")
+      ]);
       setParams(p);
       setPanels(pn);
       setInventoryItems(inv);
+      setInstruments(instr);
     } catch (e) { notify(e.message, true); }
     setLoading(false);
   }, [notify]);
@@ -767,7 +779,13 @@ function ParametersTab({ notify }) {
             <Field label="Category"><input value={paramForm.category} onChange={e => setParamForm({ ...paramForm, category: e.target.value })} className="input" /></Field>
 
             <Field label="Test Group"><input value={paramForm.testGroup} onChange={e => setParamForm({ ...paramForm, testGroup: e.target.value })} className="input" /></Field>
-            <Field label="Instrument"><input value={paramForm.instrument} onChange={e => setParamForm({ ...paramForm, instrument: e.target.value })} className="input" /></Field>
+            <Field label="Instrument (free-text label)"><input value={paramForm.instrument} onChange={e => setParamForm({ ...paramForm, instrument: e.target.value })} className="input" /></Field>
+            <Field label="Instrument (linked — enforces calibration/breakdown rules)">
+              <select value={paramForm.instrumentId} onChange={e => setParamForm({ ...paramForm, instrumentId: e.target.value })} className="input">
+                <option value="">— none / not tracked —</option>
+                {instruments.map(i => <option key={i.InstrumentID} value={i.InstrumentID}>{i.InstrumentName} ({i.InstrumentCode})</option>)}
+              </select>
+            </Field>
             <Field label="Decimal Places"><input type="number" value={paramForm.decimalPlaces} onChange={e => setParamForm({ ...paramForm, decimalPlaces: e.target.value })} className="input" /></Field>
 
             <div className="col-span-3 border-t border-slate-100 pt-4">
@@ -1242,6 +1260,316 @@ function InventoryDetailModal({ inventoryId, onClose, notify }) {
             ))}
           </tbody>
         </table>
+      </div>
+    </div>
+  );
+}
+
+// ====== INSTRUMENTS TAB (Instrument Management — Ch 07) ======
+const INSTRUMENT_CATEGORIES = ["Chemical Instruments", "Microbiology Instruments", "Physical Test Instruments", "General Laboratory Equipment", "Cold Storage Equipment", "Field Instruments", "Utility Equipment"];
+const CALIBRATION_RESULTS = ["Pass", "Fail"];
+const BREAKDOWN_REPAIR_STATUSES = ["Open", "In Progress", "Resolved"];
+const EMPTY_INSTRUMENT_FORM = {
+  instrumentCode: "", instrumentName: "", instrumentType: "", category: "", department: "",
+  manufacturer: "", model: "", serialNumber: "", assetNumber: "", purchaseDate: "", installationDate: "",
+  warrantyExpiry: "", amcExpiry: "", location: "", responsiblePerson: "",
+  calibrationFrequencyDays: "", pmFrequencyDays: "", remarks: ""
+};
+
+function InstrumentsTab({ notify }) {
+  const [instruments, setInstruments] = useState([]);
+  const [loading, setLoading] = useState(true);
+  const [showForm, setShowForm] = useState(false);
+  const [form, setForm] = useState(EMPTY_INSTRUMENT_FORM);
+  const [openId, setOpenId] = useState(null);
+
+  const load = useCallback(async () => {
+    setLoading(true);
+    try { setInstruments(await callApi("listInstruments")); }
+    catch (e) { notify(e.message, true); }
+    setLoading(false);
+  }, [notify]);
+
+  useEffect(() => { load(); }, [load]);
+
+  const submit = async (e) => {
+    e.preventDefault();
+    try {
+      const data = await callApi("createInstrument", form);
+      notify(`${data.InstrumentName} registered`);
+      setForm(EMPTY_INSTRUMENT_FORM);
+      setShowForm(false);
+      load();
+    } catch (e) { notify(e.message, true); }
+  };
+
+  return (
+    <div>
+      <div className="flex items-center justify-between mb-4">
+        <h2 className="text-lg font-semibold text-slate-900">Instruments</h2>
+        <button onClick={() => setShowForm(s => !s)}
+          className="px-4 py-2 bg-slate-900 text-white rounded-lg text-sm font-medium hover:bg-slate-800">
+          {showForm ? "Cancel" : "+ Register Instrument"}
+        </button>
+      </div>
+
+      {showForm && (
+        <form onSubmit={submit} className="bg-white border border-slate-200 rounded-xl p-5 mb-6 grid grid-cols-3 gap-4">
+          <Field label="Instrument Code *"><input required value={form.instrumentCode} onChange={e => setForm({ ...form, instrumentCode: e.target.value })} className="input" /></Field>
+          <Field label="Instrument Name *"><input required value={form.instrumentName} onChange={e => setForm({ ...form, instrumentName: e.target.value })} placeholder="e.g. UV-Vis Spectrophotometer" className="input" /></Field>
+          <Field label="Category">
+            <select value={form.category} onChange={e => setForm({ ...form, category: e.target.value })} className="input">
+              <option value="">— select —</option>
+              {INSTRUMENT_CATEGORIES.map(c => <option key={c} value={c}>{c}</option>)}
+            </select>
+          </Field>
+
+          <Field label="Instrument Type"><input value={form.instrumentType} onChange={e => setForm({ ...form, instrumentType: e.target.value })} className="input" /></Field>
+          <Field label="Department"><input value={form.department} onChange={e => setForm({ ...form, department: e.target.value })} className="input" /></Field>
+          <Field label="Location"><input value={form.location} onChange={e => setForm({ ...form, location: e.target.value })} className="input" /></Field>
+
+          <Field label="Manufacturer"><input value={form.manufacturer} onChange={e => setForm({ ...form, manufacturer: e.target.value })} className="input" /></Field>
+          <Field label="Model"><input value={form.model} onChange={e => setForm({ ...form, model: e.target.value })} className="input" /></Field>
+          <Field label="Serial Number"><input value={form.serialNumber} onChange={e => setForm({ ...form, serialNumber: e.target.value })} className="input" /></Field>
+
+          <Field label="Asset Number"><input value={form.assetNumber} onChange={e => setForm({ ...form, assetNumber: e.target.value })} className="input" /></Field>
+          <Field label="Responsible Person"><input value={form.responsiblePerson} onChange={e => setForm({ ...form, responsiblePerson: e.target.value })} className="input" /></Field>
+          <div />
+
+          <Field label="Purchase Date"><input type="date" value={form.purchaseDate} onChange={e => setForm({ ...form, purchaseDate: e.target.value })} className="input" /></Field>
+          <Field label="Installation Date"><input type="date" value={form.installationDate} onChange={e => setForm({ ...form, installationDate: e.target.value })} className="input" /></Field>
+          <Field label="Warranty Expiry"><input type="date" value={form.warrantyExpiry} onChange={e => setForm({ ...form, warrantyExpiry: e.target.value })} className="input" /></Field>
+
+          <Field label="AMC Expiry"><input type="date" value={form.amcExpiry} onChange={e => setForm({ ...form, amcExpiry: e.target.value })} className="input" /></Field>
+          <Field label="Calibration Frequency (days)"><input type="number" value={form.calibrationFrequencyDays} onChange={e => setForm({ ...form, calibrationFrequencyDays: e.target.value })} className="input" /></Field>
+          <Field label="PM Frequency (days)"><input type="number" value={form.pmFrequencyDays} onChange={e => setForm({ ...form, pmFrequencyDays: e.target.value })} className="input" /></Field>
+
+          <div className="col-span-3">
+            <Field label="Remarks"><textarea value={form.remarks} onChange={e => setForm({ ...form, remarks: e.target.value })} className="input" rows="2" /></Field>
+          </div>
+          <div className="col-span-3">
+            <button type="submit" className="px-4 py-2 bg-teal-600 text-white rounded-lg text-sm font-medium hover:bg-teal-700">Register Instrument</button>
+          </div>
+        </form>
+      )}
+
+      <div className="bg-white border border-slate-200 rounded-xl overflow-x-auto">
+        <table className="w-full text-sm">
+          <thead className="bg-slate-50 text-slate-500 text-xs uppercase">
+            <tr>
+              <th className="text-left px-4 py-3">Code</th>
+              <th className="text-left px-4 py-3">Name</th>
+              <th className="text-left px-4 py-3">Category</th>
+              <th className="text-left px-4 py-3">Next Calibration</th>
+              <th className="text-left px-4 py-3">Status</th>
+              <th className="text-left px-4 py-3"></th>
+            </tr>
+          </thead>
+          <tbody className="divide-y divide-slate-100">
+            {loading && <tr><td className="px-4 py-6 text-slate-400" colSpan="6">Loading…</td></tr>}
+            {!loading && instruments.length === 0 && <tr><td className="px-4 py-6 text-slate-400" colSpan="6">No instruments registered yet.</td></tr>}
+            {instruments.map(i => (
+              <tr key={i.InstrumentID}>
+                <td className="px-4 py-3 mono text-slate-700">{i.InstrumentCode}</td>
+                <td className="px-4 py-3">{i.InstrumentName}</td>
+                <td className="px-4 py-3 text-slate-500 text-xs">{i.Category}</td>
+                <td className="px-4 py-3 text-xs text-slate-500">{i.NextCalibrationDate ? String(i.NextCalibrationDate).slice(0, 10) : "—"}</td>
+                <td className="px-4 py-3"><StatusBadge status={i.ComputedStatus} /></td>
+                <td className="px-4 py-3">
+                  <button onClick={() => setOpenId(i.InstrumentID)} className="text-xs text-teal-700 hover:underline">Open</button>
+                </td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      </div>
+
+      {openId && <InstrumentDetailModal instrumentId={openId} onClose={() => { setOpenId(null); load(); }} notify={notify} />}
+    </div>
+  );
+}
+
+function InstrumentDetailModal({ instrumentId, onClose, notify }) {
+  const [detail, setDetail] = useState(null);
+  const [showCal, setShowCal] = useState(false);
+  const [showPm, setShowPm] = useState(false);
+  const [showTicket, setShowTicket] = useState(false);
+  const [calForm, setCalForm] = useState({ calibrationDate: "", performedBy: "", internalExternal: "Internal", referenceStandard: "", procedure: "", acceptanceCriteria: "", result: "Pass", certificateNumber: "", nextDueDate: "" });
+  const [pmForm, setPmForm] = useState({ pmDate: "", approvedBy: "", checklist: "", nextPmDate: "" });
+  const [ticketForm, setTicketForm] = useState({ problemDescription: "", priority: "Medium", assignedEngineer: "" });
+
+  const load = useCallback(async () => {
+    try { setDetail(await callApi("getInstrumentDetail", { instrumentId })); }
+    catch (e) { notify(e.message, true); }
+  }, [instrumentId, notify]);
+
+  useEffect(() => { load(); }, [load]);
+
+  const submitCal = async (e) => {
+    e.preventDefault();
+    try {
+      await callApi("recordCalibration", { instrumentId, ...calForm });
+      notify("Calibration recorded");
+      setShowCal(false);
+      load();
+    } catch (e) { notify(e.message, true); }
+  };
+
+  const submitPm = async (e) => {
+    e.preventDefault();
+    try {
+      await callApi("recordMaintenance", { instrumentId, ...pmForm });
+      notify("Maintenance recorded");
+      setShowPm(false);
+      load();
+    } catch (e) { notify(e.message, true); }
+  };
+
+  const submitTicket = async (e) => {
+    e.preventDefault();
+    try {
+      await callApi("openBreakdownTicket", { instrumentId, ...ticketForm });
+      notify("Breakdown ticket opened");
+      setShowTicket(false);
+      setTicketForm({ problemDescription: "", priority: "Medium", assignedEngineer: "" });
+      load();
+    } catch (e) { notify(e.message, true); }
+  };
+
+  const resolveTicket = async (ticketId) => {
+    const rootCause = window.prompt("Root cause?");
+    if (rootCause === null) return;
+    const correctiveAction = window.prompt("Corrective action?");
+    try {
+      await callApi("updateBreakdownTicket", { ticketId, repairStatus: "Resolved", rootCause, correctiveAction });
+      notify("Ticket resolved — instrument available again");
+      load();
+    } catch (e) { notify(e.message, true); }
+  };
+
+  if (!detail) return null;
+  const { instrument, calibrations, maintenance, breakdowns, usageLog } = detail;
+  const openTickets = breakdowns.filter(t => t.RepairStatus !== "Resolved");
+
+  return (
+    <div className="fixed inset-0 bg-black/40 flex items-center justify-center z-20 p-6" onClick={onClose}>
+      <div className="bg-white rounded-xl max-w-4xl w-full max-h-[85vh] overflow-y-auto p-6" onClick={e => e.stopPropagation()}>
+        <div className="flex items-start justify-between mb-4">
+          <div>
+            <h3 className="text-lg font-semibold text-slate-900">{instrument.InstrumentName}</h3>
+            <p className="text-sm text-slate-500 mono">{instrument.InstrumentCode} · {instrument.Category}</p>
+          </div>
+          <div className="flex items-center gap-3">
+            <StatusBadge status={instrument.ComputedStatus} />
+            <button onClick={onClose} className="text-slate-400 hover:text-slate-600 text-xl leading-none">&times;</button>
+          </div>
+        </div>
+
+        {openTickets.length > 0 && (
+          <div className="bg-rose-50 border border-rose-200 rounded-lg p-3 mb-4">
+            <p className="text-sm font-medium text-rose-700 mb-2">Open Breakdown Ticket(s)</p>
+            {openTickets.map(t => (
+              <div key={t.TicketID} className="flex items-center justify-between text-xs text-rose-700 py-1">
+                <span>{t.TicketID}: {t.ProblemDescription} ({t.Priority})</span>
+                <button onClick={() => resolveTicket(t.TicketID)} className="px-2 py-1 bg-rose-600 text-white rounded text-xs">Resolve</button>
+              </div>
+            ))}
+          </div>
+        )}
+
+        <div className="flex gap-2 mb-4">
+          <button onClick={() => { setShowCal(s => !s); setShowPm(false); setShowTicket(false); }} className="px-3 py-1.5 bg-blue-600 text-white rounded-lg text-xs font-medium">Record Calibration</button>
+          <button onClick={() => { setShowPm(s => !s); setShowCal(false); setShowTicket(false); }} className="px-3 py-1.5 bg-indigo-600 text-white rounded-lg text-xs font-medium">Record Maintenance</button>
+          <button onClick={() => { setShowTicket(s => !s); setShowCal(false); setShowPm(false); }} className="px-3 py-1.5 bg-rose-600 text-white rounded-lg text-xs font-medium">Report Breakdown</button>
+        </div>
+
+        {showCal && (
+          <form onSubmit={submitCal} className="bg-slate-50 border border-slate-200 rounded-xl p-4 mb-4 grid grid-cols-3 gap-3">
+            <Field label="Calibration Date *"><input required type="date" value={calForm.calibrationDate} onChange={e => setCalForm({ ...calForm, calibrationDate: e.target.value })} className="input" /></Field>
+            <Field label="Performed By"><input value={calForm.performedBy} onChange={e => setCalForm({ ...calForm, performedBy: e.target.value })} className="input" /></Field>
+            <Field label="Internal / External">
+              <select value={calForm.internalExternal} onChange={e => setCalForm({ ...calForm, internalExternal: e.target.value })} className="input">
+                <option>Internal</option><option>External</option>
+              </select>
+            </Field>
+            <Field label="Reference Standard"><input value={calForm.referenceStandard} onChange={e => setCalForm({ ...calForm, referenceStandard: e.target.value })} className="input" /></Field>
+            <Field label="Certificate Number"><input value={calForm.certificateNumber} onChange={e => setCalForm({ ...calForm, certificateNumber: e.target.value })} className="input" /></Field>
+            <Field label="Result *">
+              <select value={calForm.result} onChange={e => setCalForm({ ...calForm, result: e.target.value })} className="input">
+                {CALIBRATION_RESULTS.map(r => <option key={r} value={r}>{r}</option>)}
+              </select>
+            </Field>
+            <div className="col-span-3">
+              <Field label="Acceptance Criteria"><input value={calForm.acceptanceCriteria} onChange={e => setCalForm({ ...calForm, acceptanceCriteria: e.target.value })} className="input" /></Field>
+            </div>
+            <Field label="Next Due Date (auto if blank)"><input type="date" value={calForm.nextDueDate} onChange={e => setCalForm({ ...calForm, nextDueDate: e.target.value })} className="input" /></Field>
+            <div className="col-span-3">
+              <button type="submit" className="px-4 py-2 bg-teal-600 text-white rounded-lg text-sm font-medium">Save Calibration</button>
+            </div>
+          </form>
+        )}
+
+        {showPm && (
+          <form onSubmit={submitPm} className="bg-slate-50 border border-slate-200 rounded-xl p-4 mb-4 grid grid-cols-3 gap-3">
+            <Field label="PM Date *"><input required type="date" value={pmForm.pmDate} onChange={e => setPmForm({ ...pmForm, pmDate: e.target.value })} className="input" /></Field>
+            <Field label="Approved By"><input value={pmForm.approvedBy} onChange={e => setPmForm({ ...pmForm, approvedBy: e.target.value })} className="input" /></Field>
+            <Field label="Next PM Date (auto if blank)"><input type="date" value={pmForm.nextPmDate} onChange={e => setPmForm({ ...pmForm, nextPmDate: e.target.value })} className="input" /></Field>
+            <div className="col-span-3">
+              <Field label="Checklist"><textarea value={pmForm.checklist} onChange={e => setPmForm({ ...pmForm, checklist: e.target.value })} className="input" rows="2" /></Field>
+            </div>
+            <div className="col-span-3">
+              <button type="submit" className="px-4 py-2 bg-teal-600 text-white rounded-lg text-sm font-medium">Save Maintenance</button>
+            </div>
+          </form>
+        )}
+
+        {showTicket && (
+          <form onSubmit={submitTicket} className="bg-slate-50 border border-slate-200 rounded-xl p-4 mb-4 grid grid-cols-3 gap-3">
+            <div className="col-span-3">
+              <Field label="Problem Description *"><textarea required value={ticketForm.problemDescription} onChange={e => setTicketForm({ ...ticketForm, problemDescription: e.target.value })} className="input" rows="2" /></Field>
+            </div>
+            <Field label="Priority">
+              <select value={ticketForm.priority} onChange={e => setTicketForm({ ...ticketForm, priority: e.target.value })} className="input">
+                <option>Low</option><option>Medium</option><option>High</option><option>Urgent</option>
+              </select>
+            </Field>
+            <Field label="Assigned Engineer"><input value={ticketForm.assignedEngineer} onChange={e => setTicketForm({ ...ticketForm, assignedEngineer: e.target.value })} className="input" /></Field>
+            <div className="col-span-3">
+              <button type="submit" className="px-4 py-2 bg-rose-600 text-white rounded-lg text-sm font-medium">Open Ticket</button>
+            </div>
+          </form>
+        )}
+
+        <div className="grid grid-cols-2 gap-4 text-sm mb-4">
+          <div>
+            <p className="font-medium text-slate-700 mb-1">Calibration History ({calibrations.length})</p>
+            <div className="max-h-32 overflow-y-auto text-xs text-slate-500 space-y-1">
+              {calibrations.map(c => (
+                <div key={c.CalibrationID}>{String(c.CalibrationDate).slice(0, 10)} — {c.Result} {c.NextDueDate ? `(next: ${String(c.NextDueDate).slice(0, 10)})` : ""}</div>
+              ))}
+              {calibrations.length === 0 && <div className="text-slate-400">None recorded yet.</div>}
+            </div>
+          </div>
+          <div>
+            <p className="font-medium text-slate-700 mb-1">Maintenance History ({maintenance.length})</p>
+            <div className="max-h-32 overflow-y-auto text-xs text-slate-500 space-y-1">
+              {maintenance.map(m => (
+                <div key={m.PMID}>{String(m.PMDate).slice(0, 10)} {m.NextPMDate ? `(next: ${String(m.NextPMDate).slice(0, 10)})` : ""}</div>
+              ))}
+              {maintenance.length === 0 && <div className="text-slate-400">None recorded yet.</div>}
+            </div>
+          </div>
+        </div>
+
+        <div>
+          <p className="font-medium text-slate-700 mb-1 text-sm">Usage Log ({usageLog.length}) — every result traced to this instrument</p>
+          <div className="max-h-32 overflow-y-auto text-xs text-slate-500 space-y-1">
+            {usageLog.slice().reverse().map(u => (
+              <div key={u.UsageID}>{String(u.UsedAt).slice(0, 16).replace("T", " ")} — {u.ParameterID} on {u.SampleID} (batch {u.BatchID}) by {u.Analyst}</div>
+            ))}
+            {usageLog.length === 0 && <div className="text-slate-400">No usage recorded yet.</div>}
+          </div>
+        </div>
       </div>
     </div>
   );
