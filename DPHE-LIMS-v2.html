@@ -1,0 +1,1889 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>DPHE-LIMS v2</title>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/react/18.2.0/umd/react.production.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/react-dom/18.2.0/umd/react-dom.production.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/babel-standalone/7.23.5/babel.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/xlsx/0.18.5/xlsx.full.min.js"></script>
+<script src="https://cdn.tailwindcss.com"></script>
+<style>
+  body { font-family: 'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif; }
+  .mono { font-family: 'JetBrains Mono', 'SF Mono', Consolas, monospace; }
+  @media print {
+    body * { visibility: hidden; }
+    .printable-report, .printable-report * { visibility: visible; }
+    .printable-report { position: absolute; top: 0; left: 0; width: 100%; }
+    .no-print { display: none !important; }
+  }
+</style>
+</head>
+<body class="bg-slate-50">
+<div id="root"></div>
+
+<script type="text/babel" data-presets="react">
+const { useState, useEffect, useCallback } = React;
+
+// ====== CONFIG ======
+// Paste your deployed Apps Script Web App URL here after deployment.
+const API_URL = "https://script.google.com/macros/s/AKfycby5K8An_mi9tpZ8T_fQJEmVHQSqlYWXFtrbxDbw-qUThxVmdaXCk__6WdRQ4sQvCD-B/exec";
+const CURRENT_USER = "pks"; // TODO: wire to real auth later (Phase 7)
+
+// ====== STATUS -> COLOR MAP (functional signature: color encodes lifecycle stage, not decoration) ======
+const STATUS_COLORS = {
+  "Draft":            "bg-slate-200 text-slate-700",
+  "Assigned":         "bg-sky-100 text-sky-800",
+  "In Progress":      "bg-amber-100 text-amber-800",
+  "Partial Completed":"bg-orange-100 text-orange-800",
+  "Completed":        "bg-teal-100 text-teal-800",
+  "Ready for Review": "bg-teal-100 text-teal-800",
+  "Under Review":     "bg-violet-100 text-violet-800",
+  "Approved":         "bg-emerald-100 text-emerald-800",
+  "Report Generated": "bg-blue-100 text-blue-800",
+  "Released":         "bg-indigo-100 text-indigo-800",
+  "Closed":           "bg-gray-300 text-gray-800",
+  "Archived":         "bg-gray-200 text-gray-500",
+  "Rejected":         "bg-rose-100 text-rose-800",
+  "Registered":       "bg-slate-200 text-slate-700",
+  "In Batch":         "bg-sky-100 text-sky-800",
+  "Cancelled":        "bg-rose-100 text-rose-800",
+  "Pending Inspection": "bg-amber-100 text-amber-800",
+  "Quarantine":       "bg-orange-100 text-orange-800",
+  "Available":        "bg-emerald-100 text-emerald-800",
+  "Blocked":          "bg-rose-100 text-rose-800",
+  "Damaged":          "bg-rose-100 text-rose-800",
+  "Lost":             "bg-rose-100 text-rose-800",
+  "Expired":          "bg-rose-100 text-rose-800",
+  "Consumed":         "bg-gray-200 text-gray-600",
+};
+
+function StatusBadge({ status }) {
+  const cls = STATUS_COLORS[status] || "bg-slate-100 text-slate-600";
+  return <span className={`inline-block px-2.5 py-1 rounded-full text-xs font-medium ${cls}`}>{status}</span>;
+}
+
+// ====== API HELPER ======
+async function callApi(action, payload = {}) {
+  const body = JSON.stringify({ action, user: CURRENT_USER, ...payload });
+  const res = await fetch(API_URL, {
+    method: "POST",
+    body,
+  });
+  const json = await res.json();
+  if (!json.ok) throw new Error(json.error || "Unknown error");
+  return json.data;
+}
+
+const QC_TYPES = [
+  "Method Blank", "Laboratory Blank", "Reagent Blank", "Field Blank",
+  "Duplicate Sample", "Laboratory Duplicate", "Field Duplicate",
+  "Spike Sample", "Matrix Spike", "Matrix Spike Duplicate",
+  "Control Sample", "Reference Material", "CRM",
+  "Calibration Verification", "Continuing Calibration Verification (CCV)",
+  "Continuing Calibration Blank (CCB)", "Laboratory Control Sample (LCS)"
+];
+const OOS_DECISIONS = ["Laboratory Error - Retest", "Sampling Error", "Customer Error", "Method Limitation", "Unknown Cause", "Confirmed OOS"];
+
+// ====== APP SHELL ======
+function App() {
+  const [tab, setTab] = useState("samples");
+  const [toast, setToast] = useState(null);
+
+  const notify = (msg, isError) => {
+    setToast({ msg, isError });
+    setTimeout(() => setToast(null), 4000);
+  };
+
+  return (
+    <div className="min-h-screen">
+      <header className="bg-white border-b border-slate-200 sticky top-0 z-10">
+        <div className="max-w-6xl mx-auto px-6 py-4 flex items-center justify-between">
+          <div>
+            <h1 className="text-xl font-semibold text-slate-900">DPHE-LIMS <span className="text-slate-400 font-normal">v2</span></h1>
+            <p className="text-xs text-slate-500">Water Quality Testing — Sample, Batch &amp; Test Type Core (Phase 1-2)</p>
+          </div>
+          <nav className="flex gap-1 bg-slate-100 rounded-lg p-1">
+            {["samples", "batches", "parameters", "inventory"].map(t => (
+              <button
+                key={t}
+                onClick={() => setTab(t)}
+                className={`px-4 py-1.5 rounded-md text-sm font-medium capitalize transition ${
+                  tab === t ? "bg-white shadow-sm text-slate-900" : "text-slate-500 hover:text-slate-700"
+                }`}
+              >
+                {t}
+              </button>
+            ))}
+          </nav>
+        </div>
+      </header>
+
+      <main className="max-w-6xl mx-auto px-6 py-8">
+        {tab === "samples" && <SamplesTab notify={notify} />}
+        {tab === "batches" && <BatchesTab notify={notify} />}
+        {tab === "parameters" && <ParametersTab notify={notify} />}
+        {tab === "inventory" && <InventoryTab notify={notify} />}
+      </main>
+
+      {toast && (
+        <div className={`fixed bottom-6 right-6 px-4 py-3 rounded-lg shadow-lg text-sm font-medium ${
+          toast.isError ? "bg-rose-600 text-white" : "bg-slate-900 text-white"
+        }`}>
+          {toast.msg}
+        </div>
+      )}
+    </div>
+  );
+}
+
+// ====== SAMPLES TAB ======
+const CLIENT_TYPES = ["DPHE", "Private Organization", "Other Govt. Institution", "Walk-in Customer", "Others"];
+const CLIENT_TYPES_REQUIRING_GPS = ["DPHE"];
+const CLIENT_TYPES_REQUIRING_ORG_REF = ["DPHE", "Private Organization", "Other Govt. Institution", "Others"];
+const WATER_POINT_TYPES = ["Tube Well", "Pond Sand Filter", "Rain Water Harvesting", "Piped Water Supply", "Dug Well", "Deep Tube Well", "Other"];
+
+const BULK_UPLOAD_COLUMNS = [
+  "customerName", "fatherHusbandName", "district", "upazilla", "union",
+  "location", "latitude", "longitude", "waterPointType", "sampleType", "collectionDate"
+];
+
+const EMPTY_SAMPLE_FORM = {
+  clientType: "", organizationName: "", referenceNo: "", forwardedByName: "", forwardedByContact: "",
+  customerName: "", fatherHusbandName: "", district: "", upazilla: "", union: "",
+  location: "", latitude: "", longitude: "", waterPointType: "", sampleType: "", collectionDate: ""
+};
+
+// Maps a raw Sample row (as returned by the backend) back into form-field shape, for editing
+function sampleRowToForm(s) {
+  return {
+    clientType: s.ClientType || "", organizationName: s.OrganizationName || "", referenceNo: s.ReferenceNo || "",
+    forwardedByName: s.ForwardedByName || "", forwardedByContact: s.ForwardedByContact || "",
+    customerName: s.CustomerName || "", fatherHusbandName: s.FatherHusbandName || "",
+    district: s.District || "", upazilla: s.Upazilla || "", union: s.Union || "",
+    location: s.Location || "", latitude: s.Latitude || "", longitude: s.Longitude || "",
+    waterPointType: s.WaterPointType || "", sampleType: s.SampleType || "", collectionDate: s.CollectionDate || ""
+  };
+}
+
+function SampleForm({ form, setForm, onSubmit, submitLabel }) {
+  const gpsRequired = CLIENT_TYPES_REQUIRING_GPS.includes(form.clientType);
+  const orgRefRequired = CLIENT_TYPES_REQUIRING_ORG_REF.includes(form.clientType);
+
+  return (
+    <form onSubmit={onSubmit} className="bg-white border border-slate-200 rounded-xl p-5 mb-6 grid grid-cols-3 gap-4">
+      <Field label="Client Type *">
+        <select required value={form.clientType} onChange={e => setForm({ ...form, clientType: e.target.value })} className="input">
+          <option value="">— select —</option>
+          {CLIENT_TYPES.map(s => <option key={s} value={s}>{s}</option>)}
+        </select>
+      </Field>
+      <div className="col-span-2" />
+
+      {orgRefRequired && (
+        <>
+          <Field label="Organization / Institution Name *">
+            <input required value={form.organizationName} onChange={e => setForm({ ...form, organizationName: e.target.value })}
+              placeholder="Who is sending this sample" className="input" />
+          </Field>
+          <Field label="Reference / Forwarding Letter No *">
+            <input required value={form.referenceNo} onChange={e => setForm({ ...form, referenceNo: e.target.value })}
+              placeholder="e.g. DPHE/RNG/2026/114" className="input" />
+          </Field>
+          <div />
+          <Field label="Forwarded By (contact person)">
+            <input value={form.forwardedByName} onChange={e => setForm({ ...form, forwardedByName: e.target.value })} className="input" />
+          </Field>
+          <Field label="Contact Number">
+            <input value={form.forwardedByContact} onChange={e => setForm({ ...form, forwardedByContact: e.target.value })} className="input" />
+          </Field>
+          <div />
+        </>
+      )}
+
+      <Field label="Customer Name">
+        <input required value={form.customerName} onChange={e => setForm({ ...form, customerName: e.target.value })}
+          placeholder="Name on the sample / site owner" className="input" />
+      </Field>
+      <Field label="Father's / Husband's Name">
+        <input value={form.fatherHusbandName} onChange={e => setForm({ ...form, fatherHusbandName: e.target.value })}
+          className="input" />
+      </Field>
+      <div />
+
+      <Field label="District">
+        <input value={form.district} onChange={e => setForm({ ...form, district: e.target.value })} className="input" />
+      </Field>
+      <Field label="Upazilla">
+        <input value={form.upazilla} onChange={e => setForm({ ...form, upazilla: e.target.value })} className="input" />
+      </Field>
+      <Field label="Union">
+        <input value={form.union} onChange={e => setForm({ ...form, union: e.target.value })} className="input" />
+      </Field>
+
+      <Field label="Location / Address">
+        <input value={form.location} onChange={e => setForm({ ...form, location: e.target.value })}
+          placeholder="Village / landmark" className="input" />
+      </Field>
+      <Field label={`Latitude${gpsRequired ? " *" : ""}`}>
+        <input required={gpsRequired} type="number" step="any" value={form.latitude}
+          onChange={e => setForm({ ...form, latitude: e.target.value })} className="input" />
+      </Field>
+      <Field label={`Longitude${gpsRequired ? " *" : ""}`}>
+        <input required={gpsRequired} type="number" step="any" value={form.longitude}
+          onChange={e => setForm({ ...form, longitude: e.target.value })} className="input" />
+      </Field>
+      {gpsRequired && (
+        <p className="col-span-3 -mt-2 text-xs text-amber-700">Latitude/Longitude is mandatory for DPHE samples.</p>
+      )}
+
+      <Field label="Type of Water Point">
+        <select value={form.waterPointType} onChange={e => setForm({ ...form, waterPointType: e.target.value })} className="input">
+          <option value="">— select —</option>
+          {WATER_POINT_TYPES.map(w => <option key={w} value={w}>{w}</option>)}
+        </select>
+      </Field>
+      <Field label="Sample Type *">
+        <input required value={form.sampleType} onChange={e => setForm({ ...form, sampleType: e.target.value })}
+          placeholder="e.g. Tube well water" className="input" />
+      </Field>
+      <Field label="Collection Date">
+        <input type="date" value={form.collectionDate} onChange={e => setForm({ ...form, collectionDate: e.target.value })}
+          className="input" />
+      </Field>
+
+      <div className="col-span-3">
+        <button type="submit" className="px-4 py-2 bg-teal-600 text-white rounded-lg text-sm font-medium hover:bg-teal-700">
+          {submitLabel}
+        </button>
+      </div>
+    </form>
+  );
+}
+
+function SamplesTab({ notify }) {
+  const [samples, setSamples] = useState([]);
+  const [loading, setLoading] = useState(true);
+  const [showForm, setShowForm] = useState(false);
+  const [showBulk, setShowBulk] = useState(false);
+  const [editingId, setEditingId] = useState(null); // SampleID currently being edited, or null for "create new"
+  const [form, setForm] = useState(EMPTY_SAMPLE_FORM);
+
+  const load = useCallback(async () => {
+    setLoading(true);
+    try {
+      const data = await callApi("listSamples");
+      setSamples(data.reverse());
+    } catch (e) { notify(e.message, true); }
+    setLoading(false);
+  }, [notify]);
+
+  useEffect(() => { load(); }, [load]);
+
+  const openCreate = () => { setEditingId(null); setForm(EMPTY_SAMPLE_FORM); setShowForm(true); setShowBulk(false); };
+  const openEdit = (s) => { setEditingId(s.SampleID); setForm(sampleRowToForm(s)); setShowForm(true); setShowBulk(false); };
+
+  const submit = async (e) => {
+    e.preventDefault();
+    try {
+      if (editingId) {
+        await callApi("updateSample", { sampleId: editingId, ...form });
+        notify("Sample updated");
+      } else {
+        await callApi("createSample", form);
+        notify("Sample registered");
+      }
+      setForm(EMPTY_SAMPLE_FORM);
+      setShowForm(false);
+      setEditingId(null);
+      load();
+    } catch (e) { notify(e.message, true); }
+  };
+
+  const cancelSample = async (s) => {
+    const reason = window.prompt(`Cancel sample ${s.SampleID} — reason?`);
+    if (!reason) return;
+    try {
+      await callApi("cancelSample", { sampleId: s.SampleID, reason });
+      notify(`Sample ${s.SampleID} cancelled`);
+      load();
+    } catch (e) { notify(e.message, true); }
+  };
+
+  return (
+    <div>
+      <div className="flex items-center justify-between mb-4">
+        <h2 className="text-lg font-semibold text-slate-900">Samples</h2>
+        <div className="flex gap-2">
+          <button onClick={() => { setShowBulk(s => !s); setShowForm(false); }}
+            className="px-4 py-2 bg-white border border-slate-300 text-slate-700 rounded-lg text-sm font-medium hover:bg-slate-50">
+            {showBulk ? "Cancel" : "⬆ Bulk Upload"}
+          </button>
+          <button onClick={showForm ? () => setShowForm(false) : openCreate}
+            className="px-4 py-2 bg-slate-900 text-white rounded-lg text-sm font-medium hover:bg-slate-800">
+            {showForm ? "Cancel" : "+ Register Sample"}
+          </button>
+        </div>
+      </div>
+
+      {showBulk && <BulkUploadPanel notify={notify} onDone={() => { setShowBulk(false); load(); }} />}
+
+      {showForm && (
+        <SampleForm form={form} setForm={setForm} onSubmit={submit} submitLabel={editingId ? "Save Changes" : "Register"} />
+      )}
+
+      <div className="bg-white border border-slate-200 rounded-xl overflow-x-auto">
+        <table className="w-full text-sm">
+          <thead className="bg-slate-50 text-slate-500 text-xs uppercase">
+            <tr>
+              <th className="text-left px-4 py-3">Sample ID</th>
+              <th className="text-left px-4 py-3">Customer</th>
+              <th className="text-left px-4 py-3">Client</th>
+              <th className="text-left px-4 py-3">Reference No</th>
+              <th className="text-left px-4 py-3">District/Upazilla</th>
+              <th className="text-left px-4 py-3">Type</th>
+              <th className="text-left px-4 py-3">GPS</th>
+              <th className="text-left px-4 py-3">Status</th>
+              <th className="text-left px-4 py-3"></th>
+            </tr>
+          </thead>
+          <tbody className="divide-y divide-slate-100">
+            {loading && <tr><td className="px-4 py-6 text-slate-400" colSpan="9">Loading…</td></tr>}
+            {!loading && samples.length === 0 && <tr><td className="px-4 py-6 text-slate-400" colSpan="9">No samples yet.</td></tr>}
+            {samples.map(s => (
+              <tr key={s.SampleID}>
+                <td className="px-4 py-3 mono text-slate-700">{s.SampleID}</td>
+                <td className="px-4 py-3">
+                  {s.CustomerName}
+                  {s.FatherHusbandName && <div className="text-xs text-slate-400">S/O, D/O, W/O {s.FatherHusbandName}</div>}
+                </td>
+                <td className="px-4 py-3 text-xs text-slate-500">
+                  {s.ClientType}
+                  {s.OrganizationName && <div className="text-slate-400">{s.OrganizationName}</div>}
+                </td>
+                <td className="px-4 py-3 text-xs text-slate-500 mono">{s.ReferenceNo || "—"}</td>
+                <td className="px-4 py-3 text-slate-500 text-xs">{[s.District, s.Upazilla].filter(Boolean).join(" / ")}</td>
+                <td className="px-4 py-3">{s.SampleType}</td>
+                <td className="px-4 py-3 text-xs text-slate-400">{s.Latitude && s.Longitude ? `${s.Latitude}, ${s.Longitude}` : "—"}</td>
+                <td className="px-4 py-3"><StatusBadge status={s.Status} /></td>
+                <td className="px-4 py-3">
+                  {s.Status === "Registered" && (
+                    <div className="flex gap-2">
+                      <button onClick={() => openEdit(s)} className="text-xs text-slate-600 hover:underline">Edit</button>
+                      <button onClick={() => cancelSample(s)} className="text-xs text-rose-600 hover:underline">Cancel</button>
+                    </div>
+                  )}
+                </td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      </div>
+    </div>
+  );
+}
+
+// ====== BULK UPLOAD (Excel/CSV) ======
+function BulkUploadPanel({ notify, onDone }) {
+  const [common, setCommon] = useState({
+    clientType: "", organizationName: "", referenceNo: "", forwardedByName: "", forwardedByContact: ""
+  });
+  const [rows, setRows] = useState([]);
+  const [fileName, setFileName] = useState("");
+  const [submitting, setSubmitting] = useState(false);
+  const [result, setResult] = useState(null);
+
+  const orgRefRequired = CLIENT_TYPES_REQUIRING_ORG_REF.includes(common.clientType);
+  const commonValid = common.clientType && (!orgRefRequired || (common.organizationName && common.referenceNo));
+
+  const downloadTemplate = () => {
+    const ws = XLSX.utils.json_to_sheet([{
+      customerName: "Rahim Uddin", fatherHusbandName: "Karim Uddin",
+      district: "Rangpur", upazilla: "Sadar", union: "Radhaballav", location: "Village name",
+      latitude: "25.7439", longitude: "89.2752", waterPointType: "Tube Well",
+      sampleType: "Tube well water", collectionDate: "2026-07-25"
+    }], { header: BULK_UPLOAD_COLUMNS });
+    const wb = XLSX.utils.book_new();
+    XLSX.utils.book_append_sheet(wb, ws, "Samples");
+    XLSX.writeFile(wb, "DPHE-LIMS-Sample-Upload-Template.xlsx");
+  };
+
+  const handleFile = (e) => {
+    const file = e.target.files[0];
+    if (!file) return;
+    setFileName(file.name);
+    setResult(null);
+    const reader = new FileReader();
+    reader.onload = (evt) => {
+      const wb = XLSX.read(evt.target.result, { type: "binary" });
+      const sheet = wb.Sheets[wb.SheetNames[0]];
+      const parsed = XLSX.utils.sheet_to_json(sheet, { defval: "" });
+      setRows(parsed);
+    };
+    reader.readAsBinaryString(file);
+  };
+
+  const submit = async () => {
+    if (!rows.length) { notify("No rows to upload", true); return; }
+    setSubmitting(true);
+    try {
+      // Same client/organization/reference info applies to every sample in this upload —
+      // entered once here rather than repeated in every spreadsheet row.
+      const merged = rows.map(r => ({ ...common, ...r }));
+      const data = await callApi("bulkCreateSamples", { samples: merged });
+      setResult(data);
+      if (data.createdCount > 0) notify(`${data.createdCount} sample(s) created`);
+      if (data.errors.length === 0) onDone();
+    } catch (e) { notify(e.message, true); }
+    setSubmitting(false);
+  };
+
+  return (
+    <div className="bg-white border border-slate-200 rounded-xl p-5 mb-6">
+      <p className="text-sm font-medium text-slate-700 mb-3">Who is this batch of samples from? (applies to every row in the file)</p>
+      <div className="grid grid-cols-3 gap-4 mb-4">
+        <Field label="Client Type *">
+          <select required value={common.clientType} onChange={e => setCommon({ ...common, clientType: e.target.value })} className="input">
+            <option value="">— select —</option>
+            {CLIENT_TYPES.map(s => <option key={s} value={s}>{s}</option>)}
+          </select>
+        </Field>
+        {orgRefRequired && (
+          <>
+            <Field label="Organization / Institution Name *">
+              <input required value={common.organizationName} onChange={e => setCommon({ ...common, organizationName: e.target.value })} className="input" />
+            </Field>
+            <Field label="Reference / Forwarding Letter No *">
+              <input required value={common.referenceNo} onChange={e => setCommon({ ...common, referenceNo: e.target.value })} className="input" />
+            </Field>
+            <Field label="Forwarded By (contact person)">
+              <input value={common.forwardedByName} onChange={e => setCommon({ ...common, forwardedByName: e.target.value })} className="input" />
+            </Field>
+            <Field label="Contact Number">
+              <input value={common.forwardedByContact} onChange={e => setCommon({ ...common, forwardedByContact: e.target.value })} className="input" />
+            </Field>
+          </>
+        )}
+      </div>
+
+      {!commonValid && (
+        <p className="text-xs text-amber-700 mb-3">Fill in the client details above before uploading the file.</p>
+      )}
+
+      <div className={commonValid ? "" : "opacity-40 pointer-events-none"}>
+        <div className="flex items-center justify-between mb-3">
+          <p className="text-sm text-slate-600">Upload an Excel (.xlsx) or CSV file with the per-sample details.</p>
+          <button onClick={downloadTemplate} className="text-xs text-teal-700 font-medium hover:underline">Download template</button>
+        </div>
+        <input type="file" accept=".xlsx,.xls,.csv" onChange={handleFile} disabled={!commonValid}
+          className="block w-full text-sm text-slate-600 file:mr-4 file:py-2 file:px-4 file:rounded-lg file:border-0 file:bg-slate-100 file:text-slate-700 file:text-sm" />
+      </div>
+
+      {rows.length > 0 && commonValid && (
+        <div className="mt-4">
+          <p className="text-sm text-slate-700 mb-2">{fileName}: <strong>{rows.length}</strong> row(s) parsed.</p>
+          <button disabled={submitting} onClick={submit}
+            className="px-4 py-2 bg-teal-600 text-white rounded-lg text-sm font-medium hover:bg-teal-700 disabled:opacity-50">
+            {submitting ? "Uploading…" : `Upload ${rows.length} sample(s)`}
+          </button>
+        </div>
+      )}
+
+      {result && (
+        <div className="mt-4 text-sm">
+          <p className="text-emerald-700 font-medium">{result.createdCount} created</p>
+          {result.errors.length > 0 && (
+            <div className="mt-2">
+              <p className="text-rose-700 font-medium">{result.errors.length} failed:</p>
+              <ul className="mt-1 space-y-1 max-h-40 overflow-y-auto">
+                {result.errors.map((e, i) => (
+                  <li key={i} className="text-xs text-rose-600">Row {e.row}: {e.message}</li>
+                ))}
+              </ul>
+            </div>
+          )}
+        </div>
+      )}
+    </div>
+  );
+}
+
+// ====== SAMPLE PICKER (searchable, filterable — for fast multi-select when many samples arrive together) ======
+function SamplePicker({ samples, selectedIds, onToggle, onSelectAll, onClearAll }) {
+  const [search, setSearch] = useState("");
+  const [refFilter, setRefFilter] = useState("");
+  const [districtFilter, setDistrictFilter] = useState("");
+  const [clientFilter, setClientFilter] = useState("");
+
+  const referenceOptions = Array.from(new Set(samples.map(s => s.ReferenceNo).filter(Boolean)));
+  const districtOptions = Array.from(new Set(samples.map(s => s.District).filter(Boolean)));
+  const clientOptions = Array.from(new Set(samples.map(s => s.ClientType).filter(Boolean)));
+
+  const filtered = samples.filter(s => {
+    if (refFilter && s.ReferenceNo !== refFilter) return false;
+    if (districtFilter && s.District !== districtFilter) return false;
+    if (clientFilter && s.ClientType !== clientFilter) return false;
+    if (search) {
+      // Global search across every identifying field, not just ID/customer/location
+      const hay = [
+        s.SampleID, s.CustomerName, s.FatherHusbandName, s.Location, s.ReferenceNo,
+        s.OrganizationName, s.ForwardedByName, s.ClientType, s.SampleType, s.WaterPointType,
+        s.District, s.Upazilla, s.Union
+      ].filter(Boolean).join(" ").toLowerCase();
+      if (!hay.includes(search.toLowerCase())) return false;
+    }
+    return true;
+  });
+
+  const filteredIds = filtered.map(s => s.SampleID);
+  const allFilteredSelected = filteredIds.length > 0 && filteredIds.every(id => selectedIds.includes(id));
+
+  return (
+    <div>
+      <div className="flex flex-wrap gap-2 mb-2">
+        <input placeholder="Search anything — ID, name, reference, location, sample type…" value={search} onChange={e => setSearch(e.target.value)}
+          className="input flex-1 min-w-[220px]" />
+        <select value={refFilter} onChange={e => setRefFilter(e.target.value)} className="input w-auto">
+          <option value="">All reference no.</option>
+          {referenceOptions.map(r => <option key={r} value={r}>{r}</option>)}
+        </select>
+        <select value={districtFilter} onChange={e => setDistrictFilter(e.target.value)} className="input w-auto">
+          <option value="">All districts</option>
+          {districtOptions.map(d => <option key={d} value={d}>{d}</option>)}
+        </select>
+        <select value={clientFilter} onChange={e => setClientFilter(e.target.value)} className="input w-auto">
+          <option value="">All client types</option>
+          {clientOptions.map(c => <option key={c} value={c}>{c}</option>)}
+        </select>
+      </div>
+
+      <div className="flex items-center justify-between mb-1">
+        <span className="text-xs text-slate-500">{filtered.length} shown · {selectedIds.length} selected</span>
+        {filtered.length > 0 && (
+          <button type="button"
+            onClick={() => allFilteredSelected ? onClearAll(filteredIds) : onSelectAll(filteredIds)}
+            className="text-xs text-teal-700 font-medium hover:underline">
+            {allFilteredSelected ? "Deselect all shown" : `Select all ${filtered.length} shown`}
+          </button>
+        )}
+      </div>
+
+      <div className="border border-slate-200 rounded-lg max-h-72 overflow-y-auto overflow-x-auto">
+        <table className="w-full text-xs">
+          <thead className="bg-slate-50 text-slate-500 uppercase sticky top-0">
+            <tr>
+              <th className="px-2 py-1.5 w-6"></th>
+              <th className="text-left px-2 py-1.5">Sample</th>
+              <th className="text-left px-2 py-1.5">Client</th>
+              <th className="text-left px-2 py-1.5">Reference</th>
+              <th className="text-left px-2 py-1.5">Location</th>
+              <th className="text-left px-2 py-1.5">Sample Type / Water Point</th>
+              <th className="text-left px-2 py-1.5">Collected</th>
+              <th className="text-left px-2 py-1.5">GPS</th>
+            </tr>
+          </thead>
+          <tbody className="divide-y divide-slate-100">
+            {filtered.map(s => (
+              <tr key={s.SampleID} className={selectedIds.includes(s.SampleID) ? "bg-teal-50" : ""}>
+                <td className="px-2 py-1.5">
+                  <input type="checkbox" checked={selectedIds.includes(s.SampleID)} onChange={() => onToggle(s.SampleID)} />
+                </td>
+                <td className="px-2 py-1.5">
+                  <div className="mono">{s.SampleID}</div>
+                  <div className="text-slate-600">{s.CustomerName}</div>
+                  {s.FatherHusbandName && <div className="text-slate-400">S/O, D/O, W/O {s.FatherHusbandName}</div>}
+                </td>
+                <td className="px-2 py-1.5 text-slate-500">
+                  <div>{s.ClientType || "—"}</div>
+                  {s.OrganizationName && <div className="text-slate-400">{s.OrganizationName}</div>}
+                </td>
+                <td className="px-2 py-1.5 text-slate-500">{s.ReferenceNo || "—"}</td>
+                <td className="px-2 py-1.5 text-slate-500">
+                  {[s.District, s.Upazilla, s.Union].filter(Boolean).join(" / ") || "—"}
+                  {s.Location && <div className="text-slate-400">{s.Location}</div>}
+                </td>
+                <td className="px-2 py-1.5 text-slate-500">
+                  <div>{s.SampleType || "—"}</div>
+                  {s.WaterPointType && <div className="text-slate-400">{s.WaterPointType}</div>}
+                </td>
+                <td className="px-2 py-1.5 text-slate-500">{s.CollectionDate ? String(s.CollectionDate).slice(0, 10) : "—"}</td>
+                <td className="px-2 py-1.5 text-slate-400">{s.Latitude && s.Longitude ? `${s.Latitude}, ${s.Longitude}` : "—"}</td>
+              </tr>
+            ))}
+            {samples.length === 0 && (
+              <tr><td colSpan="8" className="px-2 py-4 text-center text-slate-400">No eligible samples. Register one first.</td></tr>
+            )}
+            {samples.length > 0 && filtered.length === 0 && (
+              <tr><td colSpan="8" className="px-2 py-4 text-center text-slate-400">No samples match this filter.</td></tr>
+            )}
+          </tbody>
+        </table>
+      </div>
+    </div>
+  );
+}
+
+// ====== PARAMETERS TAB (Test Type & Parameter Management — Ch 05) ======
+const EMPTY_PARAM_FORM = {
+  parameterId: "", name: "", shortName: "", unit: "", methodRef: "", category: "", testGroup: "",
+  instrument: "", formula: "", rawInputFields: "", lod: "", loq: "",
+  minDetection: "", maxDetection: "", decimalPlaces: "2",
+  referenceLimitMin: "", referenceLimitMax: "", referenceStandard: "", tatHours: "", mandatory: true,
+  linkedUsage: [] // [{inventoryId, qtyPerTest}] — chemicals/reagents auto-deducted per test
+};
+
+function parseLinkedUsageForForm(str) {
+  if (!str) return [];
+  return String(str).split(",").map(pair => {
+    const [inventoryId, qty] = pair.split(":");
+    return { inventoryId: (inventoryId || "").trim(), qtyPerTest: qty || "" };
+  }).filter(u => u.inventoryId);
+}
+
+function linkedUsageToString(arr) {
+  return arr.filter(u => u.inventoryId && u.qtyPerTest).map(u => `${u.inventoryId}:${u.qtyPerTest}`).join(",");
+}
+
+function paramRowToForm(p) {
+  return {
+    parameterId: p.ParameterID, name: p.Name || "", shortName: p.ShortName || "", unit: p.Unit || "",
+    methodRef: p.MethodRef || "", category: p.Category || "", testGroup: p.TestGroup || "",
+    instrument: p.Instrument || "", formula: p.Formula || "", rawInputFields: p.RawInputFields || "",
+    lod: p.LOD || "", loq: p.LOQ || "", minDetection: p.MinDetection ?? "", maxDetection: p.MaxDetection ?? "",
+    decimalPlaces: String(p.DecimalPlaces ?? "2"), referenceLimitMin: p.ReferenceLimitMin ?? "",
+    referenceLimitMax: p.ReferenceLimitMax ?? "", referenceStandard: p.ReferenceStandard || "",
+    tatHours: p.TATHours ?? "", mandatory: p.Mandatory !== false,
+    linkedUsage: parseLinkedUsageForForm(p.LinkedInventoryUsage)
+  };
+}
+
+function ParametersTab({ notify }) {
+  const [params, setParams] = useState([]);
+  const [panels, setPanels] = useState([]);
+  const [inventoryItems, setInventoryItems] = useState([]);
+  const [loading, setLoading] = useState(true);
+  const [showParamForm, setShowParamForm] = useState(false);
+  const [showPanelForm, setShowPanelForm] = useState(false);
+  const [editingParamId, setEditingParamId] = useState(null); // ParameterID being edited, or null for "create new"
+  const [paramForm, setParamForm] = useState(EMPTY_PARAM_FORM);
+  const [panelForm, setPanelForm] = useState({ panelId: "", panelName: "", parameterIds: [] });
+
+  const load = useCallback(async () => {
+    setLoading(true);
+    try {
+      const [p, pn, inv] = await Promise.all([callApi("listParameterMaster"), callApi("listPanelMaster"), callApi("listInventoryMaster")]);
+      setParams(p);
+      setPanels(pn);
+      setInventoryItems(inv);
+    } catch (e) { notify(e.message, true); }
+    setLoading(false);
+  }, [notify]);
+
+  useEffect(() => { load(); }, [load]);
+
+  const openCreateParam = () => { setEditingParamId(null); setParamForm(EMPTY_PARAM_FORM); setShowParamForm(true); };
+  const openEditParam = (p) => { setEditingParamId(p.ParameterID); setParamForm(paramRowToForm(p)); setShowParamForm(true); };
+
+  const submitParam = async (e) => {
+    e.preventDefault();
+    try {
+      const payload = { ...paramForm, linkedInventoryUsage: linkedUsageToString(paramForm.linkedUsage) };
+      if (editingParamId) {
+        await callApi("updateParameter", { ...payload, parameterId: editingParamId });
+        notify(`Parameter ${editingParamId} updated`);
+      } else {
+        await callApi("createParameter", payload);
+        notify(`Parameter ${paramForm.parameterId} created`);
+      }
+      setParamForm(EMPTY_PARAM_FORM);
+      setShowParamForm(false);
+      setEditingParamId(null);
+      load();
+    } catch (e) { notify(e.message, true); }
+  };
+
+  const addUsageRow = () => setParamForm(f => ({ ...f, linkedUsage: [...f.linkedUsage, { inventoryId: "", qtyPerTest: "" }] }));
+  const updateUsageRow = (idx, field, value) => setParamForm(f => ({
+    ...f, linkedUsage: f.linkedUsage.map((u, i) => i === idx ? { ...u, [field]: value } : u)
+  }));
+  const removeUsageRow = (idx) => setParamForm(f => ({ ...f, linkedUsage: f.linkedUsage.filter((_, i) => i !== idx) }));
+
+  const deactivateParam = async (p) => {
+    const reason = window.prompt(`Delete (deactivate) parameter ${p.ParameterID} — reason?`);
+    if (!reason) return;
+    try {
+      await callApi("setParameterActive", { parameterId: p.ParameterID, active: false, reason });
+      notify(`Parameter ${p.ParameterID} deactivated`);
+      load();
+    } catch (e) { notify(e.message, true); }
+  };
+
+  const reactivateParam = async (p) => {
+    try {
+      await callApi("setParameterActive", { parameterId: p.ParameterID, active: true, reason: "Reactivated" });
+      notify(`Parameter ${p.ParameterID} reactivated`);
+      load();
+    } catch (e) { notify(e.message, true); }
+  };
+
+  const togglePanelParam = (id) => setPanelForm(f => ({
+    ...f, parameterIds: f.parameterIds.includes(id) ? f.parameterIds.filter(x => x !== id) : [...f.parameterIds, id]
+  }));
+
+  const submitPanel = async (e) => {
+    e.preventDefault();
+    try {
+      await callApi("createPanel", panelForm);
+      notify(`Panel ${panelForm.panelId} created`);
+      setPanelForm({ panelId: "", panelName: "", parameterIds: [] });
+      setShowPanelForm(false);
+      load();
+    } catch (e) { notify(e.message, true); }
+  };
+
+  return (
+    <div className="space-y-10">
+      <div>
+        <div className="flex items-center justify-between mb-4">
+          <h2 className="text-lg font-semibold text-slate-900">Parameters</h2>
+          <button onClick={showParamForm ? () => setShowParamForm(false) : openCreateParam}
+            className="px-4 py-2 bg-slate-900 text-white rounded-lg text-sm font-medium hover:bg-slate-800">
+            {showParamForm ? "Cancel" : "+ Add Parameter"}
+          </button>
+        </div>
+
+        {showParamForm && (
+          <form onSubmit={submitParam} className="bg-white border border-slate-200 rounded-xl p-5 mb-6 grid grid-cols-3 gap-4">
+            <Field label="Parameter Code *">
+              <input required disabled={!!editingParamId} value={paramForm.parameterId}
+                onChange={e => setParamForm({ ...paramForm, parameterId: e.target.value.toUpperCase() })}
+                placeholder="e.g. NH3" className={`input ${editingParamId ? "bg-slate-100 text-slate-400" : ""}`} /></Field>
+            <Field label="Name *"><input required value={paramForm.name} onChange={e => setParamForm({ ...paramForm, name: e.target.value })} placeholder="e.g. Ammonia" className="input" /></Field>
+            <Field label="Short Name"><input value={paramForm.shortName} onChange={e => setParamForm({ ...paramForm, shortName: e.target.value })} className="input" /></Field>
+
+            <Field label="Unit"><input value={paramForm.unit} onChange={e => setParamForm({ ...paramForm, unit: e.target.value })} placeholder="mg/L" className="input" /></Field>
+            <Field label="Method Ref"><input value={paramForm.methodRef} onChange={e => setParamForm({ ...paramForm, methodRef: e.target.value })} placeholder="APHA ..." className="input" /></Field>
+            <Field label="Category"><input value={paramForm.category} onChange={e => setParamForm({ ...paramForm, category: e.target.value })} className="input" /></Field>
+
+            <Field label="Test Group"><input value={paramForm.testGroup} onChange={e => setParamForm({ ...paramForm, testGroup: e.target.value })} className="input" /></Field>
+            <Field label="Instrument"><input value={paramForm.instrument} onChange={e => setParamForm({ ...paramForm, instrument: e.target.value })} className="input" /></Field>
+            <Field label="Decimal Places"><input type="number" value={paramForm.decimalPlaces} onChange={e => setParamForm({ ...paramForm, decimalPlaces: e.target.value })} className="input" /></Field>
+
+            <div className="col-span-3 border-t border-slate-100 pt-4">
+              <p className="text-xs font-medium text-slate-500 mb-2">CALCULATION (optional — leave blank for plain manual entry)</p>
+            </div>
+            <Field label="Formula">
+              <input value={paramForm.formula} onChange={e => setParamForm({ ...paramForm, formula: e.target.value })}
+                placeholder="e.g. reading - blankReading" className="input" />
+            </Field>
+            <Field label="Raw Input Fields (comma-separated names used in formula)">
+              <input value={paramForm.rawInputFields} onChange={e => setParamForm({ ...paramForm, rawInputFields: e.target.value })}
+                placeholder="e.g. reading,blankReading" className="input" />
+            </Field>
+            <div />
+
+            <div className="col-span-3 border-t border-slate-100 pt-4">
+              <p className="text-xs font-medium text-slate-500 mb-2">LIMITS (optional)</p>
+            </div>
+            <Field label="LOD"><input value={paramForm.lod} onChange={e => setParamForm({ ...paramForm, lod: e.target.value })} className="input" /></Field>
+            <Field label="LOQ"><input value={paramForm.loq} onChange={e => setParamForm({ ...paramForm, loq: e.target.value })} className="input" /></Field>
+            <Field label="TAT (hours)"><input type="number" value={paramForm.tatHours} onChange={e => setParamForm({ ...paramForm, tatHours: e.target.value })} className="input" /></Field>
+
+            <Field label="Min Detection"><input type="number" step="any" value={paramForm.minDetection} onChange={e => setParamForm({ ...paramForm, minDetection: e.target.value })} className="input" /></Field>
+            <Field label="Max Detection"><input type="number" step="any" value={paramForm.maxDetection} onChange={e => setParamForm({ ...paramForm, maxDetection: e.target.value })} className="input" /></Field>
+            <div />
+
+            <Field label="Reference Limit Min"><input type="number" step="any" value={paramForm.referenceLimitMin} onChange={e => setParamForm({ ...paramForm, referenceLimitMin: e.target.value })} className="input" /></Field>
+            <Field label="Reference Limit Max"><input type="number" step="any" value={paramForm.referenceLimitMax} onChange={e => setParamForm({ ...paramForm, referenceLimitMax: e.target.value })} className="input" /></Field>
+            <Field label="Reference Standard"><input value={paramForm.referenceStandard} onChange={e => setParamForm({ ...paramForm, referenceStandard: e.target.value })} placeholder="e.g. Bangladesh Drinking Water Standard" className="input" /></Field>
+
+            <div className="col-span-3 border-t border-slate-100 pt-4">
+              <p className="text-xs font-medium text-slate-500 mb-2">CHEMICAL / REAGENT USAGE PER TEST (optional — auto-deducted from inventory when a result is saved)</p>
+            </div>
+            <div className="col-span-3 space-y-2">
+              {paramForm.linkedUsage.map((u, idx) => (
+                <div key={idx} className="flex gap-2 items-center">
+                  <select value={u.inventoryId} onChange={e => updateUsageRow(idx, "inventoryId", e.target.value)} className="input flex-1">
+                    <option value="">— select inventory item —</option>
+                    {inventoryItems.map(it => <option key={it.InventoryID} value={it.InventoryID}>{it.ItemName} ({it.DefaultUnit})</option>)}
+                  </select>
+                  <input type="number" step="any" value={u.qtyPerTest} onChange={e => updateUsageRow(idx, "qtyPerTest", e.target.value)}
+                    placeholder="qty per test" className="input w-32" />
+                  <button type="button" onClick={() => removeUsageRow(idx)} className="text-rose-600 text-xs px-2">Remove</button>
+                </div>
+              ))}
+              <button type="button" onClick={addUsageRow} className="text-xs text-teal-700 font-medium hover:underline">+ Add chemical/reagent</button>
+            </div>
+
+            <div className="col-span-3">
+              <button type="submit" className="px-4 py-2 bg-teal-600 text-white rounded-lg text-sm font-medium hover:bg-teal-700">
+                {editingParamId ? "Save Changes" : "Create Parameter"}
+              </button>
+            </div>
+          </form>
+        )}
+
+        <div className="bg-white border border-slate-200 rounded-xl overflow-x-auto">
+          <table className="w-full text-sm">
+            <thead className="bg-slate-50 text-slate-500 text-xs uppercase">
+              <tr>
+                <th className="text-left px-4 py-3">Code</th>
+                <th className="text-left px-4 py-3">Name</th>
+                <th className="text-left px-4 py-3">Unit</th>
+                <th className="text-left px-4 py-3">Method</th>
+                <th className="text-left px-4 py-3">Category</th>
+                <th className="text-left px-4 py-3">Calculation</th>
+                <th className="text-left px-4 py-3">Reference Limit</th>
+                <th className="text-left px-4 py-3"></th>
+              </tr>
+            </thead>
+            <tbody className="divide-y divide-slate-100">
+              {loading && <tr><td className="px-4 py-6 text-slate-400" colSpan="8">Loading…</td></tr>}
+              {!loading && params.length === 0 && <tr><td className="px-4 py-6 text-slate-400" colSpan="8">No parameters yet.</td></tr>}
+              {params.map(p => (
+                <tr key={p.ParameterID} className={p.Active === false ? "opacity-50" : ""}>
+                  <td className="px-4 py-3 mono text-slate-700">{p.ParameterID}</td>
+                  <td className="px-4 py-3">
+                    {p.Name}
+                    {p.Active === false && <span className="ml-2 inline-block px-1.5 py-0.5 rounded text-[10px] font-medium bg-slate-200 text-slate-500">Inactive</span>}
+                  </td>
+                  <td className="px-4 py-3 text-slate-500">{p.Unit}</td>
+                  <td className="px-4 py-3 text-slate-500 text-xs">{p.MethodRef}</td>
+                  <td className="px-4 py-3 text-slate-500 text-xs">{p.Category}</td>
+                  <td className="px-4 py-3 text-xs">
+                    {p.Formula ? <span className="text-teal-700">Formula: {p.Formula}</span> : <span className="text-slate-400">Manual entry</span>}
+                    {p.LinkedInventoryUsage && <div className="text-amber-700 mt-0.5">⚗ Auto-deducts stock</div>}
+                  </td>
+                  <td className="px-4 py-3 text-xs text-slate-500">
+                    {(p.ReferenceLimitMin || p.ReferenceLimitMax) ? `${p.ReferenceLimitMin || "–"} to ${p.ReferenceLimitMax || "–"}` : "—"}
+                  </td>
+                  <td className="px-4 py-3">
+                    <div className="flex gap-2">
+                      {p.Active !== false ? (
+                        <>
+                          <button onClick={() => openEditParam(p)} className="text-xs text-slate-600 hover:underline">Edit</button>
+                          <button onClick={() => deactivateParam(p)} className="text-xs text-rose-600 hover:underline">Delete</button>
+                        </>
+                      ) : (
+                        <button onClick={() => reactivateParam(p)} className="text-xs text-teal-700 hover:underline">Reactivate</button>
+                      )}
+                    </div>
+                  </td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      </div>
+
+      <div>
+        <div className="flex items-center justify-between mb-4">
+          <h2 className="text-lg font-semibold text-slate-900">Test Panels</h2>
+          <button onClick={() => setShowPanelForm(s => !s)}
+            className="px-4 py-2 bg-slate-900 text-white rounded-lg text-sm font-medium hover:bg-slate-800">
+            {showPanelForm ? "Cancel" : "+ Add Panel"}
+          </button>
+        </div>
+
+        {showPanelForm && (
+          <form onSubmit={submitPanel} className="bg-white border border-slate-200 rounded-xl p-5 mb-6 space-y-4">
+            <div className="grid grid-cols-2 gap-4">
+              <Field label="Panel Code *"><input required value={panelForm.panelId} onChange={e => setPanelForm({ ...panelForm, panelId: e.target.value.toUpperCase() })} className="input" /></Field>
+              <Field label="Panel Name *"><input required value={panelForm.panelName} onChange={e => setPanelForm({ ...panelForm, panelName: e.target.value })} className="input" /></Field>
+            </div>
+            <div>
+              <label className="label">Parameters in this panel</label>
+              <div className="flex flex-wrap gap-2 mt-1">
+                {params.filter(p => p.Active !== false).map(p => (
+                  <button type="button" key={p.ParameterID} onClick={() => togglePanelParam(p.ParameterID)}
+                    className={`px-3 py-1.5 rounded-full text-xs font-medium border ${
+                      panelForm.parameterIds.includes(p.ParameterID) ? "bg-teal-600 text-white border-teal-600" : "bg-white text-slate-600 border-slate-300"
+                    }`}>
+                    {p.Name}
+                  </button>
+                ))}
+              </div>
+            </div>
+            <button type="submit" className="px-4 py-2 bg-teal-600 text-white rounded-lg text-sm font-medium hover:bg-teal-700">Create Panel</button>
+          </form>
+        )}
+
+        <div className="bg-white border border-slate-200 rounded-xl overflow-hidden">
+          <table className="w-full text-sm">
+            <thead className="bg-slate-50 text-slate-500 text-xs uppercase">
+              <tr>
+                <th className="text-left px-4 py-3">Code</th>
+                <th className="text-left px-4 py-3">Name</th>
+                <th className="text-left px-4 py-3">Parameters</th>
+              </tr>
+            </thead>
+            <tbody className="divide-y divide-slate-100">
+              {!loading && panels.length === 0 && <tr><td className="px-4 py-6 text-slate-400" colSpan="3">No panels yet.</td></tr>}
+              {panels.map(p => (
+                <tr key={p.PanelID}>
+                  <td className="px-4 py-3 mono text-slate-700">{p.PanelID}</td>
+                  <td className="px-4 py-3">{p.PanelName}</td>
+                  <td className="px-4 py-3 text-slate-500 text-xs">{p.ParameterIDs}</td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+// ====== INVENTORY TAB (Laboratory Inventory — Ch 06) ======
+const INVENTORY_CATEGORIES = ["Chemical", "Reagent", "Standard/CRM", "Consumable", "Glassware", "Instrument Spare Part", "Gas Cylinder", "General Store"];
+const QA_STATUSES = ["Pending Inspection", "Approved", "Rejected", "Quarantine", "Released"];
+const LOT_MANUAL_STATUSES = ["Available", "Blocked", "Quarantine", "Damaged", "Lost"];
+const TXN_TYPES_OUTBOUND = ["Issue", "Transfer", "Reserve", "Consumption", "Dispose"];
+const TXN_TYPES_INBOUND = ["Receive", "Return", "Release Reservation"];
+const TXN_TYPES_SIGNED = ["Adjustment", "Correction"];
+const TXN_TYPES_ALL = [...TXN_TYPES_OUTBOUND, ...TXN_TYPES_INBOUND, ...TXN_TYPES_SIGNED];
+
+const EMPTY_ITEM_FORM = {
+  category: "", subCategory: "", itemName: "", description: "", defaultUnit: "",
+  hazardClass: "", storageRequirement: "", defaultManufacturer: "", defaultSupplier: "",
+  minimumStock: "", maximumStock: "", reorderLevel: "", remarks: ""
+};
+
+function InventoryTab({ notify }) {
+  const [items, setItems] = useState([]);
+  const [loading, setLoading] = useState(true);
+  const [showForm, setShowForm] = useState(false);
+  const [form, setForm] = useState(EMPTY_ITEM_FORM);
+  const [openItemId, setOpenItemId] = useState(null);
+
+  const load = useCallback(async () => {
+    setLoading(true);
+    try {
+      const data = await callApi("listInventoryMaster");
+      setItems(data);
+    } catch (e) { notify(e.message, true); }
+    setLoading(false);
+  }, [notify]);
+
+  useEffect(() => { load(); }, [load]);
+
+  const submit = async (e) => {
+    e.preventDefault();
+    try {
+      const data = await callApi("createInventoryItem", form);
+      notify(`${data.ItemName} added to inventory master`);
+      setForm(EMPTY_ITEM_FORM);
+      setShowForm(false);
+      load();
+    } catch (e) { notify(e.message, true); }
+  };
+
+  return (
+    <div>
+      <div className="flex items-center justify-between mb-4">
+        <h2 className="text-lg font-semibold text-slate-900">Laboratory Inventory</h2>
+        <button onClick={() => setShowForm(s => !s)}
+          className="px-4 py-2 bg-slate-900 text-white rounded-lg text-sm font-medium hover:bg-slate-800">
+          {showForm ? "Cancel" : "+ Add Item"}
+        </button>
+      </div>
+
+      {showForm && (
+        <form onSubmit={submit} className="bg-white border border-slate-200 rounded-xl p-5 mb-6 grid grid-cols-3 gap-4">
+          <Field label="Category *">
+            <select required value={form.category} onChange={e => setForm({ ...form, category: e.target.value })} className="input">
+              <option value="">— select —</option>
+              {INVENTORY_CATEGORIES.map(c => <option key={c} value={c}>{c}</option>)}
+            </select>
+          </Field>
+          <Field label="Sub Category"><input value={form.subCategory} onChange={e => setForm({ ...form, subCategory: e.target.value })} className="input" /></Field>
+          <Field label="Item Name *"><input required value={form.itemName} onChange={e => setForm({ ...form, itemName: e.target.value })} placeholder="e.g. Nitric Acid" className="input" /></Field>
+
+          <Field label="Default Unit"><input value={form.defaultUnit} onChange={e => setForm({ ...form, defaultUnit: e.target.value })} placeholder="mL, g, pcs..." className="input" /></Field>
+          <Field label="Hazard Class"><input value={form.hazardClass} onChange={e => setForm({ ...form, hazardClass: e.target.value })} className="input" /></Field>
+          <Field label="Storage Requirement"><input value={form.storageRequirement} onChange={e => setForm({ ...form, storageRequirement: e.target.value })} placeholder="e.g. Cool, dark place" className="input" /></Field>
+
+          <Field label="Default Manufacturer"><input value={form.defaultManufacturer} onChange={e => setForm({ ...form, defaultManufacturer: e.target.value })} className="input" /></Field>
+          <Field label="Default Supplier"><input value={form.defaultSupplier} onChange={e => setForm({ ...form, defaultSupplier: e.target.value })} className="input" /></Field>
+          <div />
+
+          <Field label="Minimum Stock"><input type="number" step="any" value={form.minimumStock} onChange={e => setForm({ ...form, minimumStock: e.target.value })} className="input" /></Field>
+          <Field label="Maximum Stock"><input type="number" step="any" value={form.maximumStock} onChange={e => setForm({ ...form, maximumStock: e.target.value })} className="input" /></Field>
+          <Field label="Reorder Level"><input type="number" step="any" value={form.reorderLevel} onChange={e => setForm({ ...form, reorderLevel: e.target.value })} className="input" /></Field>
+
+          <div className="col-span-3">
+            <Field label="Description / Remarks"><textarea value={form.description} onChange={e => setForm({ ...form, description: e.target.value })} className="input" rows="2" /></Field>
+          </div>
+          <div className="col-span-3">
+            <button type="submit" className="px-4 py-2 bg-teal-600 text-white rounded-lg text-sm font-medium hover:bg-teal-700">Create Item</button>
+          </div>
+        </form>
+      )}
+
+      <div className="bg-white border border-slate-200 rounded-xl overflow-x-auto">
+        <table className="w-full text-sm">
+          <thead className="bg-slate-50 text-slate-500 text-xs uppercase">
+            <tr>
+              <th className="text-left px-4 py-3">Code</th>
+              <th className="text-left px-4 py-3">Item</th>
+              <th className="text-left px-4 py-3">Category</th>
+              <th className="text-left px-4 py-3">Total Stock</th>
+              <th className="text-left px-4 py-3">Nearest Expiry</th>
+              <th className="text-left px-4 py-3"></th>
+            </tr>
+          </thead>
+          <tbody className="divide-y divide-slate-100">
+            {loading && <tr><td className="px-4 py-6 text-slate-400" colSpan="6">Loading…</td></tr>}
+            {!loading && items.length === 0 && <tr><td className="px-4 py-6 text-slate-400" colSpan="6">No inventory items yet.</td></tr>}
+            {items.map(it => (
+              <tr key={it.InventoryID}>
+                <td className="px-4 py-3 mono text-slate-700">{it.InventoryID}</td>
+                <td className="px-4 py-3">
+                  {it.ItemName}
+                  {it.SubCategory && <div className="text-xs text-slate-400">{it.SubCategory}</div>}
+                </td>
+                <td className="px-4 py-3 text-slate-500 text-xs">{it.Category}</td>
+                <td className="px-4 py-3">
+                  {it.TotalStock} {it.DefaultUnit}
+                  {it.BelowReorder && <span className="ml-2 inline-block px-1.5 py-0.5 rounded text-[10px] font-medium bg-rose-100 text-rose-700">Reorder</span>}
+                </td>
+                <td className="px-4 py-3 text-xs text-slate-500">{it.NearestExpiry ? String(it.NearestExpiry).slice(0, 10) : "—"}</td>
+                <td className="px-4 py-3">
+                  <button onClick={() => setOpenItemId(it.InventoryID)} className="text-xs text-teal-700 hover:underline">Open</button>
+                </td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      </div>
+
+      {openItemId && <InventoryDetailModal inventoryId={openItemId} onClose={() => { setOpenItemId(null); load(); }} notify={notify} />}
+    </div>
+  );
+}
+
+function InventoryDetailModal({ inventoryId, onClose, notify }) {
+  const [detail, setDetail] = useState(null);
+  const [showLotForm, setShowLotForm] = useState(false);
+  const [lotForm, setLotForm] = useState({
+    lotNumber: "", batchNumber: "", supplier: "", manufacturer: "", purchaseDate: "",
+    receivedDate: "", expiryDate: "", certificateNumber: "", receivedQuantity: "", storageLocation: ""
+  });
+  const [txnLotId, setTxnLotId] = useState(null);
+  const [txnForm, setTxnForm] = useState({ transactionType: "Issue", quantity: "", referenceType: "", referenceId: "", remarks: "" });
+
+  const load = useCallback(async () => {
+    try {
+      const data = await callApi("getInventoryDetail", { inventoryId });
+      setDetail(data);
+    } catch (e) { notify(e.message, true); }
+  }, [inventoryId, notify]);
+
+  useEffect(() => { load(); }, [load]);
+
+  const submitLot = async (e) => {
+    e.preventDefault();
+    try {
+      await callApi("createLot", { inventoryId, ...lotForm });
+      notify("Lot received");
+      setLotForm({ lotNumber: "", batchNumber: "", supplier: "", manufacturer: "", purchaseDate: "", receivedDate: "", expiryDate: "", certificateNumber: "", receivedQuantity: "", storageLocation: "" });
+      setShowLotForm(false);
+      load();
+    } catch (e) { notify(e.message, true); }
+  };
+
+  const submitTxn = async (e) => {
+    e.preventDefault();
+    try {
+      const data = await callApi("createInventoryTransaction", { lotId: txnLotId, ...txnForm });
+      notify(`Recorded. New balance: ${data.newBalance}`);
+      setTxnForm({ transactionType: "Issue", quantity: "", referenceType: "", referenceId: "", remarks: "" });
+      setTxnLotId(null);
+      load();
+    } catch (e) { notify(e.message, true); }
+  };
+
+  const setQA = async (lotId, qaStatus) => {
+    const reason = window.prompt(`Set QA status to "${qaStatus}" — reason?`);
+    if (!reason) return;
+    try {
+      await callApi("updateLotQA", { lotId, qaStatus, reason });
+      notify(`QA status set to ${qaStatus}`);
+      load();
+    } catch (e) { notify(e.message, true); }
+  };
+
+  const setManualStatus = async (lotId, status) => {
+    try {
+      await callApi("updateLotManualStatus", { lotId, status, reason: "Status updated from inventory screen" });
+      notify(`Status set to ${status}`);
+      load();
+    } catch (e) { notify(e.message, true); }
+  };
+
+  if (!detail) return null;
+  const { item, lots, totalStock } = detail;
+
+  return (
+    <div className="fixed inset-0 bg-black/40 flex items-center justify-center z-20 p-6" onClick={onClose}>
+      <div className="bg-white rounded-xl max-w-5xl w-full max-h-[85vh] overflow-y-auto p-6" onClick={e => e.stopPropagation()}>
+        <div className="flex items-start justify-between mb-4">
+          <div>
+            <h3 className="text-lg font-semibold text-slate-900">{item.ItemName}</h3>
+            <p className="text-sm text-slate-500 mono">{item.InventoryID} · {item.Category}</p>
+          </div>
+          <div className="flex items-center gap-3">
+            <span className="text-sm font-medium text-slate-700">Total stock: {totalStock} {item.DefaultUnit}</span>
+            <button onClick={onClose} className="text-slate-400 hover:text-slate-600 text-xl leading-none">&times;</button>
+          </div>
+        </div>
+
+        <div className="flex justify-end mb-3">
+          <button onClick={() => setShowLotForm(s => !s)} className="px-3 py-1.5 bg-slate-900 text-white rounded-lg text-xs font-medium">
+            {showLotForm ? "Cancel" : "+ Receive New Lot"}
+          </button>
+        </div>
+
+        {showLotForm && (
+          <form onSubmit={submitLot} className="bg-slate-50 border border-slate-200 rounded-xl p-4 mb-5 grid grid-cols-3 gap-3">
+            <Field label="Lot Number *"><input required value={lotForm.lotNumber} onChange={e => setLotForm({ ...lotForm, lotNumber: e.target.value })} className="input" /></Field>
+            <Field label="Batch Number"><input value={lotForm.batchNumber} onChange={e => setLotForm({ ...lotForm, batchNumber: e.target.value })} className="input" /></Field>
+            <Field label="Certificate Number"><input value={lotForm.certificateNumber} onChange={e => setLotForm({ ...lotForm, certificateNumber: e.target.value })} className="input" /></Field>
+
+            <Field label="Supplier"><input value={lotForm.supplier} onChange={e => setLotForm({ ...lotForm, supplier: e.target.value })} className="input" /></Field>
+            <Field label="Manufacturer"><input value={lotForm.manufacturer} onChange={e => setLotForm({ ...lotForm, manufacturer: e.target.value })} className="input" /></Field>
+            <Field label={`Received Quantity * (${item.DefaultUnit || "unit"})`}><input required type="number" step="any" value={lotForm.receivedQuantity} onChange={e => setLotForm({ ...lotForm, receivedQuantity: e.target.value })} className="input" /></Field>
+
+            <Field label="Purchase Date"><input type="date" value={lotForm.purchaseDate} onChange={e => setLotForm({ ...lotForm, purchaseDate: e.target.value })} className="input" /></Field>
+            <Field label="Received Date"><input type="date" value={lotForm.receivedDate} onChange={e => setLotForm({ ...lotForm, receivedDate: e.target.value })} className="input" /></Field>
+            <Field label="Expiry Date"><input type="date" value={lotForm.expiryDate} onChange={e => setLotForm({ ...lotForm, expiryDate: e.target.value })} className="input" /></Field>
+
+            <div className="col-span-3">
+              <Field label="Storage Location"><input value={lotForm.storageLocation} onChange={e => setLotForm({ ...lotForm, storageLocation: e.target.value })} placeholder="e.g. Chemical Store > Room A > Cabinet 02 > Shelf 03" className="input" /></Field>
+            </div>
+            <div className="col-span-3">
+              <button type="submit" className="px-4 py-2 bg-teal-600 text-white rounded-lg text-sm font-medium hover:bg-teal-700">Receive Lot</button>
+            </div>
+          </form>
+        )}
+
+        <table className="w-full text-sm">
+          <thead className="bg-slate-50 text-slate-500 text-xs uppercase">
+            <tr>
+              <th className="text-left px-3 py-2">Lot</th>
+              <th className="text-left px-3 py-2">Expiry</th>
+              <th className="text-left px-3 py-2">Balance</th>
+              <th className="text-left px-3 py-2">QA Status</th>
+              <th className="text-left px-3 py-2">Status</th>
+              <th className="text-left px-3 py-2">Action</th>
+            </tr>
+          </thead>
+          <tbody className="divide-y divide-slate-100">
+            {lots.length === 0 && <tr><td colSpan="6" className="px-3 py-4 text-center text-slate-400">No lots received yet.</td></tr>}
+            {lots.map(lot => (
+              <React.Fragment key={lot.LotID}>
+                <tr className={lot.FefoRecommended ? "bg-teal-50" : ""}>
+                  <td className="px-3 py-2">
+                    <div className="mono text-xs">{lot.LotID}</div>
+                    <div className="text-xs text-slate-500">{lot.LotNumber}</div>
+                    {lot.FefoRecommended && <span className="inline-block mt-0.5 px-1.5 py-0.5 rounded text-[10px] font-medium bg-teal-600 text-white">FEFO pick</span>}
+                  </td>
+                  <td className="px-3 py-2 text-xs text-slate-500">{lot.ExpiryDate ? String(lot.ExpiryDate).slice(0, 10) : "—"}</td>
+                  <td className="px-3 py-2">{lot.Balance} {item.DefaultUnit}</td>
+                  <td className="px-3 py-2">
+                    <select value={lot.QAStatus} onChange={e => setQA(lot.LotID, e.target.value)} className="text-xs border border-slate-300 rounded px-1.5 py-1">
+                      {QA_STATUSES.map(s => <option key={s} value={s}>{s}</option>)}
+                    </select>
+                  </td>
+                  <td className="px-3 py-2"><StatusBadge status={lot.ComputedStatus} /></td>
+                  <td className="px-3 py-2">
+                    <button onClick={() => setTxnLotId(txnLotId === lot.LotID ? null : lot.LotID)} className="text-xs text-teal-700 hover:underline">
+                      {txnLotId === lot.LotID ? "Cancel" : "Transaction"}
+                    </button>
+                  </td>
+                </tr>
+                {txnLotId === lot.LotID && (
+                  <tr>
+                    <td colSpan="6" className="px-3 py-3 bg-slate-50">
+                      <form onSubmit={submitTxn} className="flex flex-wrap items-end gap-2">
+                        <div>
+                          <label className="label">Type</label>
+                          <select value={txnForm.transactionType} onChange={e => setTxnForm({ ...txnForm, transactionType: e.target.value })} className="input mt-1">
+                            {TXN_TYPES_ALL.filter(t => t !== "Receive").map(t => <option key={t} value={t}>{t}</option>)}
+                          </select>
+                        </div>
+                        <div>
+                          <label className="label">Quantity</label>
+                          <input required type="number" step="any" value={txnForm.quantity} onChange={e => setTxnForm({ ...txnForm, quantity: e.target.value })} className="input mt-1 w-24" />
+                        </div>
+                        <div>
+                          <label className="label">Reference (e.g. Batch ID)</label>
+                          <input value={txnForm.referenceId} onChange={e => setTxnForm({ ...txnForm, referenceId: e.target.value, referenceType: e.target.value ? "Batch" : "" })} className="input mt-1" />
+                        </div>
+                        <div className="flex-1 min-w-[140px]">
+                          <label className="label">Remarks</label>
+                          <input value={txnForm.remarks} onChange={e => setTxnForm({ ...txnForm, remarks: e.target.value })} className="input mt-1" />
+                        </div>
+                        <button type="submit" className="px-3 py-2 bg-slate-900 text-white rounded-lg text-xs font-medium">Save</button>
+                      </form>
+                      <div className="flex gap-2 mt-2">
+                        {LOT_MANUAL_STATUSES.map(s => (
+                          <button key={s} onClick={() => setManualStatus(lot.LotID, s)}
+                            className={`px-2 py-1 rounded text-[10px] font-medium border ${lot.ManualStatus === s ? "bg-slate-900 text-white border-slate-900" : "bg-white text-slate-600 border-slate-300"}`}>
+                            {s}
+                          </button>
+                        ))}
+                      </div>
+                    </td>
+                  </tr>
+                )}
+              </React.Fragment>
+            ))}
+          </tbody>
+        </table>
+      </div>
+    </div>
+  );
+}
+
+function BatchesTab({ notify }) {
+  const [batches, setBatches] = useState([]);
+  const [samples, setSamples] = useState([]);
+  const [paramMaster, setParamMaster] = useState([]);
+  const [panelMaster, setPanelMaster] = useState([]);
+  const [loading, setLoading] = useState(true);
+  const [showForm, setShowForm] = useState(false);
+  const [openBatch, setOpenBatch] = useState(null);
+
+  const [form, setForm] = useState({
+    batchName: "", lab: "", department: "", priority: "Normal", dueDate: "",
+    sampleIds: [], parameterIds: [], assignedAnalyst: "", reviewer: "", approver: "", remarks: ""
+  });
+
+  const load = useCallback(async () => {
+    setLoading(true);
+    try {
+      const [b, s, pm, pn] = await Promise.all([
+        callApi("listBatches"),
+        callApi("listSamples"),
+        callApi("listParameterMaster"),
+        callApi("listPanelMaster"),
+      ]);
+      setBatches(b.reverse());
+      setSamples(s);
+      setParamMaster(pm);
+      setPanelMaster(pn);
+    } catch (e) { notify(e.message, true); }
+    setLoading(false);
+  }, [notify]);
+
+  useEffect(() => { load(); }, [load]);
+
+  const eligibleSamples = samples.filter(s =>
+    ["Registered", "Completed"].includes(s.Status) // Rejected/Cancelled/Released/Archived excluded (Ch04 §7); In Batch excluded (already active elsewhere)
+  );
+
+  const toggleSample = (id) => setForm(f => ({
+    ...f, sampleIds: f.sampleIds.includes(id) ? f.sampleIds.filter(x => x !== id) : [...f.sampleIds, id]
+  }));
+  const toggleParam = (id) => setForm(f => ({
+    ...f, parameterIds: f.parameterIds.includes(id) ? f.parameterIds.filter(x => x !== id) : [...f.parameterIds, id]
+  }));
+  const loadPanel = (panelId) => {
+    const panel = panelMaster.find(p => p.PanelID === panelId);
+    if (!panel) return;
+    const ids = String(panel.ParameterIDs).split(",").map(s => s.trim()).filter(Boolean);
+    setForm(f => ({ ...f, parameterIds: Array.from(new Set([...f.parameterIds, ...ids])) }));
+  };
+
+  const submit = async (e) => {
+    e.preventDefault();
+    try {
+      const data = await callApi("createBatch", form);
+      notify(`Batch ${data.batch.BatchID} created`);
+      setForm({ batchName: "", lab: "", department: "", priority: "Normal", dueDate: "", sampleIds: [], parameterIds: [], assignedAnalyst: "", reviewer: "", approver: "", remarks: "" });
+      setShowForm(false);
+      load();
+    } catch (e) { notify(e.message, true); }
+  };
+
+  return (
+    <div>
+      <div className="flex items-center justify-between mb-4">
+        <h2 className="text-lg font-semibold text-slate-900">Batches</h2>
+        <button onClick={() => setShowForm(s => !s)}
+          className="px-4 py-2 bg-slate-900 text-white rounded-lg text-sm font-medium hover:bg-slate-800">
+          {showForm ? "Cancel" : "+ Create Batch"}
+        </button>
+      </div>
+
+      {showForm && (
+        <form onSubmit={submit} className="bg-white border border-slate-200 rounded-xl p-5 mb-6 space-y-4">
+          <div className="grid grid-cols-3 gap-4">
+            <Field label="Batch Name"><input required value={form.batchName} onChange={e => setForm({ ...form, batchName: e.target.value })} className="input" /></Field>
+            <Field label="Priority">
+              <select value={form.priority} onChange={e => setForm({ ...form, priority: e.target.value })} className="input">
+                <option>Normal</option><option>High</option><option>Urgent</option>
+              </select>
+            </Field>
+            <Field label="Due Date"><input type="date" value={form.dueDate} onChange={e => setForm({ ...form, dueDate: e.target.value })} className="input" /></Field>
+            <Field label="Lab"><input value={form.lab} onChange={e => setForm({ ...form, lab: e.target.value })} className="input" /></Field>
+            <Field label="Department"><input value={form.department} onChange={e => setForm({ ...form, department: e.target.value })} className="input" /></Field>
+            <Field label="Assigned Analyst *"><input required value={form.assignedAnalyst} onChange={e => setForm({ ...form, assignedAnalyst: e.target.value })} className="input" /></Field>
+            <Field label="Reviewer"><input value={form.reviewer} onChange={e => setForm({ ...form, reviewer: e.target.value })} className="input" /></Field>
+            <Field label="Approver"><input value={form.approver} onChange={e => setForm({ ...form, approver: e.target.value })} className="input" /></Field>
+          </div>
+
+          <div>
+            <label className="label">Samples</label>
+            <div className="mt-1">
+              <SamplePicker
+                samples={eligibleSamples}
+                selectedIds={form.sampleIds}
+                onToggle={toggleSample}
+                onSelectAll={(ids) => setForm(f => ({ ...f, sampleIds: Array.from(new Set([...f.sampleIds, ...ids])) }))}
+                onClearAll={(ids) => setForm(f => ({ ...f, sampleIds: f.sampleIds.filter(x => !ids.includes(x)) }))}
+              />
+            </div>
+          </div>
+
+          <div>
+            <label className="label">Load Test Panel</label>
+            <select onChange={e => e.target.value && loadPanel(e.target.value)} className="input mt-1" defaultValue="">
+              <option value="">— select a panel to load its parameters —</option>
+              {panelMaster.map(p => <option key={p.PanelID} value={p.PanelID}>{p.PanelName}</option>)}
+            </select>
+          </div>
+
+          <div>
+            <label className="label">Parameters</label>
+            <div className="flex flex-wrap gap-2 mt-1">
+              {paramMaster.filter(p => p.Active !== false).map(p => (
+                <button type="button" key={p.ParameterID} onClick={() => toggleParam(p.ParameterID)}
+                  className={`px-3 py-1.5 rounded-full text-xs font-medium border ${
+                    form.parameterIds.includes(p.ParameterID) ? "bg-teal-600 text-white border-teal-600" : "bg-white text-slate-600 border-slate-300"
+                  }`}>
+                  {p.Name}
+                </button>
+              ))}
+            </div>
+          </div>
+
+          <Field label="Remarks"><textarea value={form.remarks} onChange={e => setForm({ ...form, remarks: e.target.value })} className="input" rows="2" /></Field>
+
+          <button type="submit" className="px-4 py-2 bg-teal-600 text-white rounded-lg text-sm font-medium hover:bg-teal-700">
+            Create Batch
+          </button>
+        </form>
+      )}
+
+      <div className="bg-white border border-slate-200 rounded-xl overflow-hidden">
+        <table className="w-full text-sm">
+          <thead className="bg-slate-50 text-slate-500 text-xs uppercase">
+            <tr>
+              <th className="text-left px-4 py-3">Batch ID</th>
+              <th className="text-left px-4 py-3">Name</th>
+              <th className="text-left px-4 py-3">Priority</th>
+              <th className="text-left px-4 py-3">Due</th>
+              <th className="text-left px-4 py-3">Status</th>
+              <th className="text-left px-4 py-3"></th>
+            </tr>
+          </thead>
+          <tbody className="divide-y divide-slate-100">
+            {loading && <tr><td className="px-4 py-6 text-slate-400" colSpan="6">Loading…</td></tr>}
+            {!loading && batches.length === 0 && <tr><td className="px-4 py-6 text-slate-400" colSpan="6">No batches yet.</td></tr>}
+            {batches.map(b => (
+              <tr key={b.BatchID}>
+                <td className="px-4 py-3 mono text-slate-700">{b.BatchID}</td>
+                <td className="px-4 py-3">{b.BatchName}</td>
+                <td className="px-4 py-3">{b.Priority}</td>
+                <td className="px-4 py-3 text-slate-500">{b.DueDate ? String(b.DueDate).slice(0,10) : "—"}</td>
+                <td className="px-4 py-3"><StatusBadge status={b.Status} /></td>
+                <td className="px-4 py-3">
+                  <button onClick={() => setOpenBatch(b.BatchID)} className="text-teal-700 text-xs font-medium hover:underline">Open</button>
+                </td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      </div>
+
+      {openBatch && <BatchDetailModal batchId={openBatch} onClose={() => { setOpenBatch(null); load(); }} notify={notify} paramMaster={paramMaster} />}
+    </div>
+  );
+}
+
+// ====== BATCH DETAIL / WORK ITEM GRID ======
+// ====== QC CHECKS & OOS INVESTIGATIONS (Ch 08.5) ======
+function QCAndOOSPanel({ batchId, qc, paramMaster, notify, onChange, onResolveOOS, busy }) {
+  const [showQCForm, setShowQCForm] = useState(false);
+  const [qcForm, setQcForm] = useState({ qcType: "", qcName: "", parameterId: "", expectedValue: "", observedValue: "", tolerance: "" });
+  const [resolvingOOS, setResolvingOOS] = useState(null); // OOSID being resolved
+  const [oosForm, setOosForm] = useState({ decision: "", rootCause: "", correctiveAction: "" });
+
+  const submitQC = async (e) => {
+    e.preventDefault();
+    try {
+      await callApi("createQCExecution", { batchId, ...qcForm });
+      notify(`QC check logged: ${qcForm.qcName}`);
+      setQcForm({ qcType: "", qcName: "", parameterId: "", expectedValue: "", observedValue: "", tolerance: "" });
+      setShowQCForm(false);
+      onChange();
+    } catch (e) { notify(e.message, true); }
+  };
+
+  const submitResolve = async (bspId) => {
+    if (!oosForm.decision) { notify("Select a decision", true); return; }
+    await onResolveOOS("resolveOOS", bspId, oosForm);
+    setResolvingOOS(null);
+    setOosForm({ decision: "", rootCause: "", correctiveAction: "" });
+  };
+
+  return (
+    <div className="mt-6 pt-4 border-t border-slate-200 space-y-6">
+      <div>
+        <div className="flex items-center justify-between mb-2">
+          <div className="flex items-center gap-2">
+            <h4 className="text-sm font-semibold text-slate-800">QC Checks</h4>
+            {qc.qcExecutions.length > 0 && (
+              qc.qcClear
+                ? <span className="px-2 py-0.5 rounded-full text-[10px] font-medium bg-emerald-100 text-emerald-800">QC Clear</span>
+                : <span className="px-2 py-0.5 rounded-full text-[10px] font-medium bg-rose-100 text-rose-800">QC Failed — blocks approval</span>
+            )}
+          </div>
+          <button onClick={() => setShowQCForm(s => !s)} className="text-xs text-teal-700 font-medium hover:underline">
+            {showQCForm ? "Cancel" : "+ Add QC Check"}
+          </button>
+        </div>
+
+        {showQCForm && (
+          <form onSubmit={submitQC} className="bg-slate-50 rounded-lg p-3 mb-3 grid grid-cols-3 gap-2">
+            <select required value={qcForm.qcType} onChange={e => setQcForm({ ...qcForm, qcType: e.target.value })} className="input text-xs">
+              <option value="">QC Type *</option>
+              {QC_TYPES.map(t => <option key={t} value={t}>{t}</option>)}
+            </select>
+            <input required value={qcForm.qcName} onChange={e => setQcForm({ ...qcForm, qcName: e.target.value })} placeholder="QC Name *" className="input text-xs" />
+            <select value={qcForm.parameterId} onChange={e => setQcForm({ ...qcForm, parameterId: e.target.value })} className="input text-xs">
+              <option value="">Parameter (optional)</option>
+              {paramMaster.map(p => <option key={p.ParameterID} value={p.ParameterID}>{p.Name}</option>)}
+            </select>
+            <input required type="number" step="any" value={qcForm.expectedValue} onChange={e => setQcForm({ ...qcForm, expectedValue: e.target.value })} placeholder="Expected *" className="input text-xs" />
+            <input required type="number" step="any" value={qcForm.observedValue} onChange={e => setQcForm({ ...qcForm, observedValue: e.target.value })} placeholder="Observed *" className="input text-xs" />
+            <input type="number" step="any" value={qcForm.tolerance} onChange={e => setQcForm({ ...qcForm, tolerance: e.target.value })} placeholder="Tolerance (±)" className="input text-xs" />
+            <div className="col-span-3">
+              <button type="submit" className="px-3 py-1.5 bg-teal-600 text-white rounded-lg text-xs font-medium">Log QC Check</button>
+            </div>
+          </form>
+        )}
+
+        {qc.qcExecutions.length > 0 && (
+          <table className="w-full text-xs border border-slate-200 rounded-lg overflow-hidden">
+            <thead className="bg-slate-50 text-slate-500 uppercase">
+              <tr>
+                <th className="text-left px-2 py-1.5">Type</th>
+                <th className="text-left px-2 py-1.5">Name</th>
+                <th className="text-left px-2 py-1.5">Expected</th>
+                <th className="text-left px-2 py-1.5">Observed</th>
+                <th className="text-left px-2 py-1.5">Tolerance</th>
+                <th className="text-left px-2 py-1.5">Decision</th>
+              </tr>
+            </thead>
+            <tbody className="divide-y divide-slate-100">
+              {qc.qcExecutions.map(q => (
+                <tr key={q.QCExecID}>
+                  <td className="px-2 py-1.5">{q.QCType}</td>
+                  <td className="px-2 py-1.5">{q.QCName}</td>
+                  <td className="px-2 py-1.5">{q.ExpectedValue}</td>
+                  <td className="px-2 py-1.5">{q.ObservedValue}</td>
+                  <td className="px-2 py-1.5">±{q.Tolerance}</td>
+                  <td className={`px-2 py-1.5 font-medium ${q.Decision === "Pass" ? "text-emerald-700" : "text-rose-700"}`}>{q.Decision}</td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        )}
+      </div>
+
+      {qc.oosInvestigations.length > 0 && (
+        <div>
+          <h4 className="text-sm font-semibold text-slate-800 mb-2">OOS Investigations</h4>
+          <div className="space-y-2">
+            {qc.oosInvestigations.map(o => (
+              <div key={o.OOSID} className="border border-slate-200 rounded-lg p-3 text-xs">
+                <div className="flex items-center justify-between">
+                  <div>
+                    <span className="mono">{o.SampleID}</span> — {o.ParameterID}: <strong>{o.ResultValue}</strong>
+                    <span className="text-slate-400"> ({o.ReferenceLimitText})</span>
+                  </div>
+                  {o.Status === "Open"
+                    ? <span className="px-2 py-0.5 rounded-full text-[10px] font-medium bg-rose-100 text-rose-800">Open</span>
+                    : <span className="px-2 py-0.5 rounded-full text-[10px] font-medium bg-slate-200 text-slate-600">Closed: {o.Decision}</span>}
+                </div>
+
+                {o.Status === "Open" && resolvingOOS !== o.OOSID && (
+                  <button onClick={() => setResolvingOOS(o.OOSID)} className="mt-2 text-teal-700 font-medium hover:underline">Resolve Investigation</button>
+                )}
+
+                {o.Status === "Open" && resolvingOOS === o.OOSID && (
+                  <div className="mt-2 space-y-2 bg-slate-50 p-2 rounded">
+                    <select value={oosForm.decision} onChange={e => setOosForm({ ...oosForm, decision: e.target.value })} className="input text-xs">
+                      <option value="">Decision *</option>
+                      {OOS_DECISIONS.map(d => <option key={d} value={d}>{d}</option>)}
+                    </select>
+                    <input value={oosForm.rootCause} onChange={e => setOosForm({ ...oosForm, rootCause: e.target.value })} placeholder="Root cause" className="input text-xs" />
+                    <input value={oosForm.correctiveAction} onChange={e => setOosForm({ ...oosForm, correctiveAction: e.target.value })} placeholder="Corrective action" className="input text-xs" />
+                    <div className="flex gap-2">
+                      <button disabled={busy === o.BSPID + "resolveOOS"} onClick={() => submitResolve(o.BSPID)}
+                        className="px-3 py-1 bg-slate-900 text-white rounded text-xs disabled:opacity-40">Submit</button>
+                      <button onClick={() => setResolvingOOS(null)} className="px-3 py-1 text-slate-500 text-xs">Cancel</button>
+                    </div>
+                  </div>
+                )}
+              </div>
+            ))}
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}
+
+function BatchDetailModal({ batchId, onClose, notify, paramMaster }) {
+  const [detail, setDetail] = useState(null);
+  const [qc, setQc] = useState(null);
+  const [busy, setBusy] = useState(null);
+  const [showReport, setShowReport] = useState(false);
+
+  const load = useCallback(async () => {
+    try {
+      const [data, qcData] = await Promise.all([
+        callApi("getBatch", { batchId }),
+        callApi("getBatchQC", { batchId })
+      ]);
+      setDetail(data);
+      setQc(qcData);
+    } catch (e) { notify(e.message, true); }
+  }, [batchId, notify]);
+
+  useEffect(() => { load(); }, [load]);
+
+  const act = async (action, bspId, extra = {}) => {
+    setBusy(bspId + action);
+    try {
+      const data = await callApi(action, { bspId, ...extra });
+      if (data && data.inventoryWarnings && data.inventoryWarnings.length) {
+        notify("Stock not auto-deducted — " + data.inventoryWarnings.join("; "), true);
+      }
+      await load();
+    } catch (e) { notify(e.message, true); }
+    setBusy(null);
+  };
+
+  const batchAct = async (action) => {
+    setBusy(action);
+    try {
+      await callApi(action, { batchId });
+      notify(
+        action === "generateReport" ? "Report generated" :
+        action === "releaseBatch" ? "Batch released" : "Batch closed"
+      );
+      await load();
+    } catch (e) { notify(e.message, true); }
+    setBusy(null);
+  };
+
+  if (!detail || !qc) return null;
+  const { batch, items } = detail;
+  const paramById = Object.fromEntries(paramMaster.map(p => [p.ParameterID, p]));
+  const canGenerateReport = batch.Status === "Approved";
+  const canRelease = batch.Status === "Report Generated";
+  const canClose = batch.Status === "Released";
+  const canViewReport = ["Report Generated", "Released", "Closed"].includes(batch.Status);
+
+  return (
+    <div className="fixed inset-0 bg-black/40 flex items-center justify-center z-20 p-6" onClick={onClose}>
+      <div className="bg-white rounded-xl max-w-5xl w-full max-h-[85vh] overflow-y-auto p-6" onClick={e => e.stopPropagation()}>
+        <div className="flex items-start justify-between mb-4">
+          <div>
+            <h3 className="text-lg font-semibold text-slate-900 mono">{batch.BatchID}</h3>
+            <p className="text-sm text-slate-500">{batch.BatchName}</p>
+          </div>
+          <div className="flex items-center gap-3">
+            <StatusBadge status={batch.Status} />
+            <button onClick={onClose} className="text-slate-400 hover:text-slate-600 text-xl leading-none">&times;</button>
+          </div>
+        </div>
+
+        <table className="w-full text-sm">
+          <thead className="bg-slate-50 text-slate-500 text-xs uppercase">
+            <tr>
+              <th className="text-left px-3 py-2">Sample</th>
+              <th className="text-left px-3 py-2">Parameter</th>
+              <th className="text-left px-3 py-2">Analyst</th>
+              <th className="text-left px-3 py-2">Result</th>
+              <th className="text-left px-3 py-2">Status</th>
+              <th className="text-left px-3 py-2">Action</th>
+            </tr>
+          </thead>
+          <tbody className="divide-y divide-slate-100">
+            {items.map(it => (
+              <WorkItemRow key={it.BSPID} item={it} onAct={act} busy={busy} param={paramById[it.ParameterID]} />
+            ))}
+          </tbody>
+        </table>
+
+        <QCAndOOSPanel batchId={batchId} qc={qc} paramMaster={paramMaster} notify={notify} onChange={load} onResolveOOS={act} busy={busy} />
+
+        <div className="mt-5 pt-4 border-t border-slate-200 flex items-center gap-2">
+          {canGenerateReport && (
+            <button disabled={busy === "generateReport"} onClick={() => batchAct("generateReport")}
+              className="px-3 py-1.5 bg-blue-600 text-white rounded-lg text-xs font-medium disabled:opacity-40">
+              Generate Report
+            </button>
+          )}
+          {canViewReport && (
+            <button onClick={() => setShowReport(true)}
+              className="px-3 py-1.5 bg-white border border-slate-300 text-slate-700 rounded-lg text-xs font-medium hover:bg-slate-50">
+              View Report
+            </button>
+          )}
+          {canRelease && (
+            <button disabled={busy === "releaseBatch"} onClick={() => batchAct("releaseBatch")}
+              className="px-3 py-1.5 bg-indigo-600 text-white rounded-lg text-xs font-medium disabled:opacity-40">
+              Release to Client
+            </button>
+          )}
+          {canClose && (
+            <button disabled={busy === "closeBatch"} onClick={() => batchAct("closeBatch")}
+              className="px-3 py-1.5 bg-gray-600 text-white rounded-lg text-xs font-medium disabled:opacity-40">
+              Close Batch
+            </button>
+          )}
+        </div>
+      </div>
+
+      {showReport && <BatchReportModal batchId={batchId} onClose={() => setShowReport(false)} notify={notify} />}
+    </div>
+  );
+}
+
+// ====== PRINTABLE REPORT / CoA (Ch 15) ======
+function decisionFromFlags(flagsStr) {
+  const flags = flagsStr ? String(flagsStr).split(",").map(s => s.trim()).filter(Boolean) : [];
+  if (flags.some(f => f.startsWith("Exceeds") || f.startsWith("Below"))) return "Fail";
+  if (flags.some(f => f.includes("Detection Range"))) return "Retest Required";
+  return "Pass";
+}
+
+function BatchReportModal({ batchId, onClose, notify }) {
+  const [report, setReport] = useState(null);
+
+  useEffect(() => {
+    callApi("getBatchReport", { batchId }).then(setReport).catch(e => notify(e.message, true));
+  }, [batchId]);
+
+  if (!report) return null;
+  const { batch, items, samples } = report;
+  const itemsBySample = {};
+  items.forEach(it => {
+    if (!itemsBySample[it.SampleID]) itemsBySample[it.SampleID] = [];
+    itemsBySample[it.SampleID].push(it);
+  });
+
+  return (
+    <div className="fixed inset-0 bg-black/50 flex items-center justify-center z-30 p-6" onClick={onClose}>
+      <div className="bg-white rounded-xl max-w-4xl w-full max-h-[90vh] overflow-y-auto" onClick={e => e.stopPropagation()}>
+        <div className="no-print flex items-center justify-between px-6 py-3 border-b border-slate-200 sticky top-0 bg-white">
+          <p className="text-sm font-medium text-slate-700">Certificate of Analysis Preview</p>
+          <div className="flex gap-2">
+            <button onClick={() => window.print()} className="px-3 py-1.5 bg-slate-900 text-white rounded-lg text-xs font-medium">Print / Save as PDF</button>
+            <button onClick={onClose} className="text-slate-400 hover:text-slate-600 text-xl leading-none px-2">&times;</button>
+          </div>
+        </div>
+
+        <div className="printable-report p-8">
+          <div className="text-center border-b-2 border-slate-800 pb-4 mb-4">
+            <h1 className="text-xl font-bold">Department of Public Health Engineering (DPHE)</h1>
+            <p className="text-sm text-slate-600">Water Quality Testing Laboratory</p>
+            <h2 className="text-lg font-semibold mt-2">Certificate of Analysis</h2>
+          </div>
+
+          <div className="grid grid-cols-2 gap-x-8 gap-y-1 text-sm mb-6">
+            <p><strong>Batch ID:</strong> {batch.BatchID}</p>
+            <p><strong>Batch Name:</strong> {batch.BatchName}</p>
+            <p><strong>Lab / Department:</strong> {[batch.Lab, batch.Department].filter(Boolean).join(" / ") || "—"}</p>
+            <p><strong>Report Date:</strong> {batch.ReportGeneratedAt ? String(batch.ReportGeneratedAt).slice(0, 10) : "—"}</p>
+            <p><strong>Reviewer:</strong> {batch.Reviewer || "—"}</p>
+            <p><strong>Approver:</strong> {batch.Approver || "—"}</p>
+          </div>
+
+          {samples.map(s => (
+            <div key={s.SampleID} className="mb-8 break-inside-avoid">
+              <div className="bg-slate-100 px-3 py-2 rounded-t-lg text-sm grid grid-cols-2 gap-x-8 gap-y-0.5">
+                <p><strong>Sample ID:</strong> {s.SampleID}</p>
+                <p><strong>Customer:</strong> {s.CustomerName}</p>
+                <p><strong>Client:</strong> {s.ClientType}{s.OrganizationName ? ` — ${s.OrganizationName}` : ""}</p>
+                <p><strong>Reference No:</strong> {s.ReferenceNo || "—"}</p>
+                <p><strong>Location:</strong> {[s.District, s.Upazilla, s.Union].filter(Boolean).join(", ") || "—"}</p>
+                <p><strong>Collection Date:</strong> {s.CollectionDate ? String(s.CollectionDate).slice(0, 10) : "—"}</p>
+                <p><strong>Sample Type:</strong> {s.SampleType}</p>
+                <p><strong>GPS:</strong> {s.Latitude && s.Longitude ? `${s.Latitude}, ${s.Longitude}` : "—"}</p>
+              </div>
+              <table className="w-full text-xs border border-t-0 border-slate-300">
+                <thead className="bg-white border-b border-slate-300">
+                  <tr>
+                    <th className="text-left px-2 py-1.5 border-r border-slate-200">Parameter</th>
+                    <th className="text-left px-2 py-1.5 border-r border-slate-200">Result</th>
+                    <th className="text-left px-2 py-1.5 border-r border-slate-200">Unit</th>
+                    <th className="text-left px-2 py-1.5 border-r border-slate-200">Method</th>
+                    <th className="text-left px-2 py-1.5 border-r border-slate-200">Reference Limit</th>
+                    <th className="text-left px-2 py-1.5">Decision</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {(itemsBySample[s.SampleID] || []).map(it => (
+                    <tr key={it.BSPID} className="border-b border-slate-200">
+                      <td className="px-2 py-1.5 border-r border-slate-200">{it.ParameterName}</td>
+                      <td className="px-2 py-1.5 border-r border-slate-200 mono">{it.ResultValue}</td>
+                      <td className="px-2 py-1.5 border-r border-slate-200">{it.ParameterUnit}</td>
+                      <td className="px-2 py-1.5 border-r border-slate-200">{it.MethodRef || "—"}</td>
+                      <td className="px-2 py-1.5 border-r border-slate-200">
+                        {(it.ReferenceLimitMin || it.ReferenceLimitMax)
+                          ? `${it.ReferenceLimitMin || "–"} to ${it.ReferenceLimitMax || "–"} (${it.ReferenceStandard || "internal"})`
+                          : "—"}
+                      </td>
+                      <td className={`px-2 py-1.5 font-medium ${decisionFromFlags(it.Flags) === "Fail" ? "text-rose-700" : decisionFromFlags(it.Flags) === "Pass" ? "text-emerald-700" : "text-amber-700"}`}>
+                        {decisionFromFlags(it.Flags)}
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          ))}
+
+          <div className="grid grid-cols-2 gap-8 mt-12 text-sm">
+            <div className="text-center">
+              <div className="border-t border-slate-400 pt-1 mt-10">Reviewed By: {batch.Reviewer || "—"}</div>
+            </div>
+            <div className="text-center">
+              <div className="border-t border-slate-400 pt-1 mt-10">Approved By: {batch.Approver || "—"}</div>
+            </div>
+          </div>
+          <p className="text-[10px] text-slate-400 mt-8 text-center">
+            This report is generated by DPHE-LIMS and reflects results at the time of testing. Results relate only to the sample(s) tested.
+          </p>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+function WorkItemRow({ item, onAct, busy, param }) {
+  const [resultInput, setResultInput] = useState("");
+  const rawFieldNames = param && param.Formula ? String(param.RawInputFields).split(",").map(s => s.trim()).filter(Boolean) : [];
+  const [rawInputs, setRawInputs] = useState({});
+  const isBusy = (action) => busy === item.BSPID + action;
+  const allRawFilled = rawFieldNames.length > 0 && rawFieldNames.every(f => rawInputs[f] !== undefined && rawInputs[f] !== "");
+  const flagList = item.Flags ? String(item.Flags).split(",").map(s => s.trim()).filter(Boolean) : [];
+
+  return (
+    <tr>
+      <td className="px-3 py-2 mono text-slate-600 text-xs">{item.SampleID}</td>
+      <td className="px-3 py-2">
+        {param ? param.Name : item.ParameterID}
+        {param && param.Formula && <div className="text-xs text-slate-400">calculated: {param.Formula}</div>}
+      </td>
+      <td className="px-3 py-2 text-slate-500 text-xs">{item.AssignedAnalyst}</td>
+      <td className="px-3 py-2">
+        {item.ResultValue || <span className="text-slate-300">—</span>}
+        {flagList.length > 0 && (
+          <div className="mt-1 flex flex-wrap gap-1">
+            {flagList.map((f, i) => (
+              <span key={i} className="inline-block px-1.5 py-0.5 rounded text-[10px] font-medium bg-amber-100 text-amber-800">{f}</span>
+            ))}
+          </div>
+        )}
+      </td>
+      <td className="px-3 py-2"><StatusBadge status={item.Status} /></td>
+      <td className="px-3 py-2">
+        {item.Status === "Assigned" && rawFieldNames.length > 0 && (
+          <div className="flex flex-col gap-1">
+            <div className="flex flex-wrap gap-1">
+              {rawFieldNames.map(f => (
+                <input key={f} value={rawInputs[f] || ""} placeholder={f}
+                  onChange={e => setRawInputs(r => ({ ...r, [f]: e.target.value }))}
+                  className="w-20 px-2 py-1 border border-slate-300 rounded text-xs" />
+              ))}
+            </div>
+            <button disabled={!allRawFilled || isBusy("enterResult")}
+              onClick={() => onAct("enterResult", item.BSPID, { rawInputs })}
+              className="self-start px-2 py-1 bg-slate-900 text-white rounded text-xs disabled:opacity-40">
+              Save
+            </button>
+          </div>
+        )}
+        {item.Status === "Assigned" && rawFieldNames.length === 0 && (
+          <div className="flex gap-1">
+            <input value={resultInput} onChange={e => setResultInput(e.target.value)}
+              placeholder="value" className="w-16 px-2 py-1 border border-slate-300 rounded text-xs" />
+            <button disabled={!resultInput || isBusy("enterResult")}
+              onClick={() => onAct("enterResult", item.BSPID, { resultValue: resultInput })}
+              className="px-2 py-1 bg-slate-900 text-white rounded text-xs disabled:opacity-40">
+              Save
+            </button>
+          </div>
+        )}
+        {item.Status === "Completed" && (
+          <button disabled={isBusy("startReview")} onClick={() => onAct("startReview", item.BSPID)}
+            className="px-2 py-1 bg-violet-600 text-white rounded text-xs disabled:opacity-40">
+            Start Review
+          </button>
+        )}
+        {item.Status === "Under Review" && item.ReviewDecision !== "Accept" && (
+          <div className="flex gap-1">
+            <button disabled={isBusy("reviewDecision")} onClick={() => onAct("reviewDecision", item.BSPID, { decision: "Accept" })}
+              className="px-2 py-1 bg-emerald-600 text-white rounded text-xs disabled:opacity-40">Accept</button>
+            <button disabled={isBusy("reviewDecision")} onClick={() => onAct("reviewDecision", item.BSPID, { decision: "Reject" })}
+              className="px-2 py-1 bg-rose-600 text-white rounded text-xs disabled:opacity-40">Reject</button>
+          </div>
+        )}
+        {item.Status === "Under Review" && item.ReviewDecision === "Accept" && (
+          <div>
+            <button disabled={isBusy("approveParameter") || item.OOSStatus === "Open"} onClick={() => onAct("approveParameter", item.BSPID)}
+              className="px-2 py-1 bg-emerald-700 text-white rounded text-xs disabled:opacity-40">
+              Approve
+            </button>
+            {item.OOSStatus === "Open" && <div className="text-[10px] text-rose-600 mt-1">Resolve OOS investigation below first</div>}
+          </div>
+        )}
+        {item.Status === "Approved" && <span className="text-xs text-emerald-700">✓ Done</span>}
+      </td>
+    </tr>
+  );
+}
+
+// ====== SHARED UI BITS ======
+function Field({ label, children }) {
+  return (
+    <div>
+      <label className="label">{label}</label>
+      <div className="mt-1">{children}</div>
+    </div>
+  );
+}
+
+// inject a couple of reusable utility classes
+const styleTag = document.createElement("style");
+styleTag.innerHTML = `
+  .input { width: 100%; padding: 0.5rem 0.75rem; border: 1px solid #cbd5e1; border-radius: 0.5rem; font-size: 0.875rem; }
+  .input:focus { outline: none; border-color: #0d9488; box-shadow: 0 0 0 3px rgba(13,148,136,0.15); }
+  .label { font-size: 0.75rem; font-weight: 500; color: #475569; }
+`;
+document.head.appendChild(styleTag);
+
+ReactDOM.createRoot(document.getElementById("root")).render(<App />);
+</script>
+</body>
+</html>
