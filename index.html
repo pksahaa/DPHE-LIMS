@@ -112,6 +112,21 @@ const QC_TYPES = [
 const OOS_DECISIONS = ["Laboratory Error - Retest", "Sampling Error", "Customer Error", "Method Limitation", "Unknown Cause", "Confirmed OOS"];
 
 // ====== APP SHELL ======
+async function handleChangePassword(notify) {
+  const oldPassword = window.prompt("Current password?");
+  if (!oldPassword) return;
+  const newPassword = window.prompt("New password (min 6 characters)?");
+  if (!newPassword) return;
+  const confirm = window.prompt("Confirm new password:");
+  if (newPassword !== confirm) { notify("Passwords didn't match", true); return; }
+  try {
+    await callApi("changePassword", { oldPassword, newPassword });
+    notify("Password changed");
+  } catch (e) {
+    notify(e.message, true);
+  }
+}
+
 function App() {
   const [session, setSession] = useState(undefined); // undefined = checking, null = logged out, object = logged in
   const [tab, setTab] = useState("dashboard");
@@ -183,13 +198,14 @@ function App() {
               <div className="text-xs font-medium text-slate-700">{session.username}</div>
               <div className="text-[10px] text-slate-400">{session.role.roleName}</div>
             </div>
+            <button onClick={() => handleChangePassword(notify)} className="text-xs text-slate-500 hover:underline">Change password</button>
             <button onClick={handleLogout} className="text-xs text-rose-600 hover:underline">Log out</button>
           </div>
         </div>
       </header>
 
       <main className="max-w-6xl mx-auto px-6 py-8">
-        {tab === "dashboard" && <DashboardTab notify={notify} />}
+        {tab === "dashboard" && <DashboardTab notify={notify} can={can} />}
         {tab === "samples" && <SamplesTab notify={notify} />}
         {tab === "batches" && <BatchesTab notify={notify} can={can} />}
         {tab === "parameters" && <ParametersTab notify={notify} can={can} />}
@@ -672,7 +688,7 @@ function StatCard({ label, value, tone = "slate", sub }) {
   );
 }
 
-function DashboardTab({ notify }) {
+function DashboardTab({ notify, can }) {
   const [data, setData] = useState(null);
 
   useEffect(() => {
@@ -736,6 +752,79 @@ function DashboardTab({ notify }) {
           <StatCard label="Waived" value={data.revenue.totalWaived} tone="sky" />
           <StatCard label="Pending Govt. Deposit" value={data.revenue.pendingDeposit} tone={data.revenue.pendingDeposit > 0 ? "rose" : "slate"} />
         </div>
+      </div>
+
+      {can("admin") && <AlertSettingsPanel notify={notify} />}
+    </div>
+  );
+}
+
+// ====== ALERT SETTINGS (Ch 14 Workflow Automation — admin only) ======
+function AlertSettingsPanel({ notify }) {
+  const [settings, setSettings] = useState(null);
+  const [saving, setSaving] = useState(false);
+
+  const load = useCallback(async () => {
+    try { setSettings(await callApi("getAlertSettings")); }
+    catch (e) { notify(e.message, true); }
+  }, [notify]);
+
+  useEffect(() => { load(); }, [load]);
+
+  const save = async () => {
+    setSaving(true);
+    try {
+      await callApi("updateAlertSettings", settings);
+      notify("Alert settings saved");
+    } catch (e) { notify(e.message, true); }
+    setSaving(false);
+  };
+
+  const sendTest = async () => {
+    try {
+      const res = await callApi("sendTestAlert");
+      notify(`Test alert sent to ${res.sentTo}`);
+    } catch (e) { notify(e.message, true); }
+  };
+
+  if (!settings) return null;
+
+  const toggles = [
+    { key: "enableBatchOverdue", label: "Overdue batches" },
+    { key: "enableCalibration", label: "Instrument calibration/maintenance" },
+    { key: "enableInventory", label: "Low stock / expired inventory" },
+    { key: "enableOOS", label: "Open OOS investigations" },
+    { key: "enableDocuments", label: "Documents past review date" }
+  ];
+
+  return (
+    <div>
+      <h2 className="text-lg font-semibold text-slate-900 mb-3">Alert Settings</h2>
+      <div className="bg-white border border-slate-200 rounded-xl p-5 space-y-4">
+        <Field label="Recipient email(s), comma-separated">
+          <input value={settings.recipients} onChange={e => setSettings({ ...settings, recipients: e.target.value })}
+            placeholder="lab.manager@dphe.gov.bd, store@dphe.gov.bd" className="input" />
+        </Field>
+        <div className="flex flex-wrap gap-4">
+          {toggles.map(t => (
+            <label key={t.key} className="flex items-center gap-2 text-sm text-slate-600">
+              <input type="checkbox" checked={settings[t.key]} onChange={e => setSettings({ ...settings, [t.key]: e.target.checked })} />
+              {t.label}
+            </label>
+          ))}
+        </div>
+        <div className="flex items-center gap-3">
+          <button onClick={save} disabled={saving} className="px-4 py-2 bg-teal-600 text-white rounded-lg text-sm font-medium hover:bg-teal-700 disabled:opacity-50">
+            {saving ? "Saving…" : "Save Settings"}
+          </button>
+          <button onClick={sendTest} className="px-4 py-2 bg-white border border-slate-300 text-slate-700 rounded-lg text-sm font-medium hover:bg-slate-50">
+            Send Test Alert Now
+          </button>
+          {settings.lastRunAt && <span className="text-xs text-slate-400">Last run: {String(settings.lastRunAt).slice(0, 16).replace("T", " ")}</span>}
+        </div>
+        <p className="text-xs text-amber-700">
+          After saving, an administrator must run <span className="mono">setupDailyAlertsTrigger_</span> once from the Apps Script editor (Run button) to activate the daily 8 AM schedule — this can't be turned on from this screen alone.
+        </p>
       </div>
     </div>
   );
@@ -1253,28 +1342,50 @@ function ParametersTab({ notify, can }) {
   const [panels, setPanels] = useState([]);
   const [inventoryItems, setInventoryItems] = useState([]);
   const [instruments, setInstruments] = useState([]);
+  const [qcTemplates, setQcTemplates] = useState([]);
   const [loading, setLoading] = useState(true);
   const [showParamForm, setShowParamForm] = useState(false);
   const [showPanelForm, setShowPanelForm] = useState(false);
+  const [showQCForm, setShowQCForm] = useState(false);
   const [editingParamId, setEditingParamId] = useState(null); // ParameterID being edited, or null for "create new"
   const [paramForm, setParamForm] = useState(EMPTY_PARAM_FORM);
   const [panelForm, setPanelForm] = useState({ panelId: "", panelName: "", parameterIds: [] });
+  const [qcTemplateForm, setQcTemplateForm] = useState({ qcCode: "", qcName: "", qcType: "", applicableParameterId: "", expectedValue: "", tolerance: "", mandatory: false });
 
   const load = useCallback(async () => {
     setLoading(true);
     try {
-      const [p, pn, inv, instr] = await Promise.all([
-        callApi("listParameterMaster"), callApi("listPanelMaster"), callApi("listInventoryMaster"), callApi("listInstruments")
+      const [p, pn, inv, instr, qct] = await Promise.all([
+        callApi("listParameterMaster"), callApi("listPanelMaster"), callApi("listInventoryMaster"), callApi("listInstruments"), callApi("listQCMaster")
       ]);
       setParams(p);
       setPanels(pn);
       setInventoryItems(inv);
       setInstruments(instr);
+      setQcTemplates(qct);
     } catch (e) { notify(e.message, true); }
     setLoading(false);
   }, [notify]);
 
   useEffect(() => { load(); }, [load]);
+
+  const submitQcTemplate = async (e) => {
+    e.preventDefault();
+    try {
+      await callApi("createQCMaster", qcTemplateForm);
+      notify(`QC template ${qcTemplateForm.qcName} created`);
+      setQcTemplateForm({ qcCode: "", qcName: "", qcType: "", applicableParameterId: "", expectedValue: "", tolerance: "", mandatory: false });
+      setShowQCForm(false);
+      load();
+    } catch (e) { notify(e.message, true); }
+  };
+
+  const toggleQcTemplateActive = async (qcCode, active) => {
+    const reason = window.prompt(`${active ? "Reactivate" : "Deactivate"} this QC template — reason?`);
+    if (!reason) return;
+    try { await callApi("setQCMasterActive", { qcCode, active, reason }); notify("Updated"); load(); }
+    catch (e) { notify(e.message, true); }
+  };
 
   const openCreateParam = () => { setEditingParamId(null); setParamForm(EMPTY_PARAM_FORM); setShowParamForm(true); };
   const openEditParam = (p) => { setEditingParamId(p.ParameterID); setParamForm(paramRowToForm(p)); setShowParamForm(true); };
@@ -1532,6 +1643,80 @@ function ParametersTab({ notify, can }) {
                   <td className="px-4 py-3 mono text-slate-700">{p.PanelID}</td>
                   <td className="px-4 py-3">{p.PanelName}</td>
                   <td className="px-4 py-3 text-slate-500 text-xs">{p.ParameterIDs}</td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      </div>
+
+      <div>
+        <div className="flex items-center justify-between mb-4">
+          <h2 className="text-lg font-semibold text-slate-900">QC Templates</h2>
+          {can("manage_masters") && (
+            <button onClick={() => setShowQCForm(s => !s)} className="px-4 py-2 bg-slate-900 text-white rounded-lg text-sm font-medium hover:bg-slate-800">
+              {showQCForm ? "Cancel" : "+ Add QC Template"}
+            </button>
+          )}
+        </div>
+        <p className="text-xs text-slate-500 mb-3">Templates marked "Required" must be run and pass at least once per batch before any parameter in that batch can be approved.</p>
+
+        {showQCForm && (
+          <form onSubmit={submitQcTemplate} className="bg-white border border-slate-200 rounded-xl p-5 mb-6 grid grid-cols-3 gap-4">
+            <Field label="QC Code *"><input required value={qcTemplateForm.qcCode} onChange={e => setQcTemplateForm({ ...qcTemplateForm, qcCode: e.target.value.toUpperCase() })} className="input" /></Field>
+            <Field label="QC Name *"><input required value={qcTemplateForm.qcName} onChange={e => setQcTemplateForm({ ...qcTemplateForm, qcName: e.target.value })} className="input" /></Field>
+            <Field label="QC Type *">
+              <select required value={qcTemplateForm.qcType} onChange={e => setQcTemplateForm({ ...qcTemplateForm, qcType: e.target.value })} className="input">
+                <option value="">— select —</option>
+                {QC_TYPES.map(t => <option key={t} value={t}>{t}</option>)}
+              </select>
+            </Field>
+            <Field label="Applies to Parameter (blank = every batch)">
+              <select value={qcTemplateForm.applicableParameterId} onChange={e => setQcTemplateForm({ ...qcTemplateForm, applicableParameterId: e.target.value })} className="input">
+                <option value="">— any parameter —</option>
+                {params.map(p => <option key={p.ParameterID} value={p.ParameterID}>{p.Name}</option>)}
+              </select>
+            </Field>
+            <Field label="Default Expected Value"><input type="number" step="any" value={qcTemplateForm.expectedValue} onChange={e => setQcTemplateForm({ ...qcTemplateForm, expectedValue: e.target.value })} className="input" /></Field>
+            <Field label="Default Tolerance (±)"><input type="number" step="any" value={qcTemplateForm.tolerance} onChange={e => setQcTemplateForm({ ...qcTemplateForm, tolerance: e.target.value })} className="input" /></Field>
+            <div className="col-span-3 flex items-center gap-2">
+              <input type="checkbox" id="qcMandatory" checked={qcTemplateForm.mandatory} onChange={e => setQcTemplateForm({ ...qcTemplateForm, mandatory: e.target.checked })} />
+              <label htmlFor="qcMandatory" className="text-sm text-slate-600">Required for every applicable batch</label>
+            </div>
+            <div className="col-span-3">
+              <button type="submit" className="px-4 py-2 bg-teal-600 text-white rounded-lg text-sm font-medium hover:bg-teal-700">Create Template</button>
+            </div>
+          </form>
+        )}
+
+        <div className="bg-white border border-slate-200 rounded-xl overflow-x-auto">
+          <table className="w-full text-sm">
+            <thead className="bg-slate-50 text-slate-500 text-xs uppercase">
+              <tr>
+                <th className="text-left px-4 py-3">Code</th>
+                <th className="text-left px-4 py-3">Name</th>
+                <th className="text-left px-4 py-3">Type</th>
+                <th className="text-left px-4 py-3">Applies To</th>
+                <th className="text-left px-4 py-3">Required</th>
+                <th className="text-left px-4 py-3"></th>
+              </tr>
+            </thead>
+            <tbody className="divide-y divide-slate-100">
+              {qcTemplates.length === 0 && <tr><td className="px-4 py-6 text-slate-400" colSpan="6">No QC templates yet.</td></tr>}
+              {qcTemplates.map(t => (
+                <tr key={t.QCCode} className={t.Active === false ? "opacity-50" : ""}>
+                  <td className="px-4 py-3 mono text-slate-700">{t.QCCode}</td>
+                  <td className="px-4 py-3">{t.QCName}</td>
+                  <td className="px-4 py-3 text-slate-500 text-xs">{t.QCType}</td>
+                  <td className="px-4 py-3 text-slate-500 text-xs">{t.ApplicableParameterID || "Any"}</td>
+                  <td className="px-4 py-3">{t.Mandatory ? <span className="text-rose-700 text-xs font-medium">Required</span> : <span className="text-slate-400 text-xs">Optional</span>}</td>
+                  <td className="px-4 py-3">
+                    {can("manage_masters") && (
+                      <button onClick={() => toggleQcTemplateActive(t.QCCode, t.Active === false)} className="text-xs text-slate-600 hover:underline">
+                        {t.Active === false ? "Reactivate" : "Deactivate"}
+                      </button>
+                    )}
+                  </td>
                 </tr>
               ))}
             </tbody>
@@ -3019,18 +3204,25 @@ function BatchesTab({ notify, can }) {
 
 // ====== BATCH DETAIL / WORK ITEM GRID ======
 // ====== QC CHECKS & OOS INVESTIGATIONS (Ch 08.5) ======
-function QCAndOOSPanel({ batchId, qc, paramMaster, notify, onChange, onResolveOOS, busy }) {
+function QCAndOOSPanel({ batchId, qc, paramMaster, qcTemplates, notify, onChange, onResolveOOS, busy }) {
   const [showQCForm, setShowQCForm] = useState(false);
-  const [qcForm, setQcForm] = useState({ qcType: "", qcName: "", parameterId: "", expectedValue: "", observedValue: "", tolerance: "" });
+  const [qcForm, setQcForm] = useState({ qcCode: "", qcType: "", qcName: "", parameterId: "", expectedValue: "", observedValue: "", tolerance: "" });
   const [resolvingOOS, setResolvingOOS] = useState(null); // OOSID being resolved
   const [oosForm, setOosForm] = useState({ decision: "", rootCause: "", correctiveAction: "" });
+
+  const applyTemplate = (qcCode) => {
+    if (!qcCode) { setQcForm({ ...qcForm, qcCode: "", qcType: "", qcName: "", parameterId: "", expectedValue: "", tolerance: "" }); return; }
+    const t = qcTemplates.find(x => x.QCCode === qcCode);
+    if (!t) return;
+    setQcForm({ ...qcForm, qcCode: t.QCCode, qcType: t.QCType, qcName: t.QCName, parameterId: t.ApplicableParameterID || "", expectedValue: t.ExpectedValue, tolerance: t.Tolerance });
+  };
 
   const submitQC = async (e) => {
     e.preventDefault();
     try {
       await callApi("createQCExecution", { batchId, ...qcForm });
       notify(`QC check logged: ${qcForm.qcName}`);
-      setQcForm({ qcType: "", qcName: "", parameterId: "", expectedValue: "", observedValue: "", tolerance: "" });
+      setQcForm({ qcCode: "", qcType: "", qcName: "", parameterId: "", expectedValue: "", observedValue: "", tolerance: "" });
       setShowQCForm(false);
       onChange();
     } catch (e) { notify(e.message, true); }
@@ -3060,8 +3252,22 @@ function QCAndOOSPanel({ batchId, qc, paramMaster, notify, onChange, onResolveOO
           </button>
         </div>
 
+        {qc.missingMandatory && qc.missingMandatory.length > 0 && (
+          <div className="bg-amber-50 border border-amber-200 rounded-lg p-2 mb-3 text-xs text-amber-800">
+            Required for this batch, not yet passed: {qc.missingMandatory.join(", ")}
+          </div>
+        )}
+
         {showQCForm && (
           <form onSubmit={submitQC} className="bg-slate-50 rounded-lg p-3 mb-3 grid grid-cols-3 gap-2">
+            {qcTemplates.length > 0 && (
+              <select value={qcForm.qcCode} onChange={e => applyTemplate(e.target.value)} className="input text-xs col-span-3">
+                <option value="">— or pick a saved QC template —</option>
+                {qcTemplates.filter(t => t.Active !== false).map(t => (
+                  <option key={t.QCCode} value={t.QCCode}>{t.QCName} ({t.QCType}){t.Mandatory ? " — required" : ""}</option>
+                ))}
+              </select>
+            )}
             <select required value={qcForm.qcType} onChange={e => setQcForm({ ...qcForm, qcType: e.target.value })} className="input text-xs">
               <option value="">QC Type *</option>
               {QC_TYPES.map(t => <option key={t} value={t}>{t}</option>)}
@@ -3155,17 +3361,20 @@ function QCAndOOSPanel({ batchId, qc, paramMaster, notify, onChange, onResolveOO
 function BatchDetailModal({ batchId, onClose, notify, paramMaster, can }) {
   const [detail, setDetail] = useState(null);
   const [qc, setQc] = useState(null);
+  const [qcTemplates, setQcTemplates] = useState([]);
   const [busy, setBusy] = useState(null);
   const [showReport, setShowReport] = useState(false);
 
   const load = useCallback(async () => {
     try {
-      const [data, qcData] = await Promise.all([
+      const [data, qcData, templates] = await Promise.all([
         callApi("getBatch", { batchId }),
-        callApi("getBatchQC", { batchId })
+        callApi("getBatchQC", { batchId }),
+        callApi("listQCMaster")
       ]);
       setDetail(data);
       setQc(qcData);
+      setQcTemplates(templates);
     } catch (e) { notify(e.message, true); }
   }, [batchId, notify]);
 
@@ -3236,7 +3445,7 @@ function BatchDetailModal({ batchId, onClose, notify, paramMaster, can }) {
           </tbody>
         </table>
 
-        <QCAndOOSPanel batchId={batchId} qc={qc} paramMaster={paramMaster} notify={notify} onChange={load} onResolveOOS={act} busy={busy} />
+        <QCAndOOSPanel batchId={batchId} qc={qc} paramMaster={paramMaster} qcTemplates={qcTemplates} notify={notify} onChange={load} onResolveOOS={act} busy={busy} />
 
         <div className="mt-5 pt-4 border-t border-slate-200 flex items-center gap-2">
           {canGenerateReport && can("generate_release_reports") && (
